@@ -101,7 +101,11 @@ class LensProbe(private val context: Context) {
     fun cached(): List<Lens>? {
         if (prefs.getString("fingerprint", null) != Build.FINGERPRINT || prefs.getInt("version", 0) != VERSION) return null
         val arr = JSONArray(prefs.getString("lenses", null) ?: return null)
-        return List(arr.length()) { Lens.fromJson(arr.getJSONObject(it)) }.takeIf { it.isNotEmpty() }?.also { distinctLabels(it) }
+        return List(arr.length()) { Lens.fromJson(arr.getJSONObject(it)) }.takeIf { it.isNotEmpty() }?.also { saved ->
+            // Saved by a version that wrote them in the phone's language ("2,6x"), which nothing could read back as a number.
+            saved.forEach { it.label = it.label.replace(',', '.').replace(".0x", "x") }
+            distinctLabels(saved)
+        }
     }
 
     fun clearCache() = prefs.edit().remove("lenses").remove("fingerprint").apply()
@@ -532,7 +536,7 @@ class LensProbe(private val context: Context) {
         val back = lenses.filter { !it.front }
         val main = back.minByOrNull { abs(it.equivFocalMm - 24f) }?.equivFocalMm ?: 24f
         lenses.forEach { l ->
-            l.label = if (l.front) "Front" else "%.1fx".format(l.equivFocalMm / main).replace(".0x", "x")
+            l.label = if (l.front) "Front" else "%.1fx".format(java.util.Locale.US, l.equivFocalMm / main).replace(".0x", "x")
             // A direct route to a sensor that also has a zoom route is the backup (contrast AF).
             if (l.zoomRatio == 1f && l.physicalId == null && lenses.any { it.zoomRatio != 1f && it.physicalId == l.openId }) {
                 l.label += " (backup AF)"

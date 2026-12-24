@@ -2974,7 +2974,7 @@ class CameraActivity : Activity() {
     /** The zoom as the chips show it ("3.4×"). */
     internal fun zoomLabel(): String {
         val total = zoomTotal()
-        return (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
+        return (if (total >= 9.95f) "%.0f×" else "%.1f×").format(java.util.Locale.US, total)
     }
 
     internal fun zoomBy(factor: Float) = setZoom(zoomWish * factor)

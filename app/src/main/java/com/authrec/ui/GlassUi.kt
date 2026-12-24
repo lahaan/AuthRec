@@ -1792,7 +1792,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     /** "2.6x" → 2.6, as [CameraActivity.lensFactor] reads a lens's label. */
     private fun factorOf(label: String) = label.substringBefore('x').trim().toFloatOrNull()?.takeIf { it > 0f } ?: 1f
 
-    private fun zoomText(total: Float) = (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
+    private fun zoomText(total: Float) = (if (total >= 9.95f) "%.0f×" else "%.1f×").format(java.util.Locale.US, total)
 
     private fun fakeTotal() = factorOf(fakeLensLabels?.getOrNull(-1 - fakeLens) ?: "1x") * fakeZoom
 

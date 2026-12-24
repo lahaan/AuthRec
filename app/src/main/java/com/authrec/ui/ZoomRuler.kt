@@ -60,7 +60,7 @@ internal class ZoomRuler(context: Context) : View(context) {
      */
     fun set(total: Float, mm: Float?, from: Float, to: Float, marks: List<Pair<Float, String>>) {
         if (total == this.total && mm == this.mm && from == this.from && to == this.to && marks == this.marks) return
-        if (total != this.total) value = (if (total >= 9.95f) "%.0f×" else "%.1f×").format(total)
+        if (total != this.total) value = (if (total >= 9.95f) "%.0f×" else "%.1f×").format(java.util.Locale.US, total)
         if (mm != this.mm) equiv = mm?.let { "%.0f mm".format(it) } ?: ""
         this.total = total
         this.mm = mm
