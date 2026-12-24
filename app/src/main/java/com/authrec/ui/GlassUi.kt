@@ -218,8 +218,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         addView(modeButtons[2], LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = a.dp(6) })
     }
-    private val lookChip = captionChip("LOOK") { toggleLooks() }.apply {
-        setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6))
+    // The look's name alone, one line like its neighbours.
+    private val lookChip = kit.button("") { toggleLooks() }.apply {
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
         // Its width is known once laid out (and changes with the phone's pose): fit the name again.
         addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ -> if (r - l != oldR - oldL) post { setLookCaption() } }
     }
@@ -230,7 +232,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     }
     /** EVO, with eDR (owner: "where eDR is"): lit while on, showing its shift while it acts. */
     private val evoChip = kit.button("EVO") { a.setEvo(!a.evoOn) }
-    private val adjustChip = kit.button("Adjust") { toggle(adjustPanel) }
+    private val adjustChip = kit.button("Adjust") { toggle(adjustPanel) }.apply {
+        // A long look name is set smaller: its chip stays as high as this one all the same.
+        addOnLayoutChangeListener { _, _, t, _, b, _, _, _, _ -> if (b > t && lookChip.minHeight != b - t) post { lookChip.minHeight = b - t } }
+    }
     private val resChip = kit.button("") { a.setSuperpixel(!a.superpixel) }
     private val settingsChip = kit.button("⚙  Settings") { toggle(settingsSheet) }
 
@@ -963,7 +968,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         for (i in 0 until leftColumn.childCount) {
             val chip = leftColumn.getChildAt(i)
             chip.layoutParams = LinearLayout.LayoutParams(leftW - a.dp(44), WRAP_CONTENT).apply { bottomMargin = a.dp(7) }
-            if (chip !== lookChip) chip.setPadding(a.dp(14), a.dp(9), a.dp(14), a.dp(9))
+            val pad = a.dp(if (chip === lookChip) 10 else 14)
+            chip.setPadding(pad, a.dp(9), pad, a.dp(9))
         }
         // Centred between the mode switch (~100 dp) and Settings (~54 dp), i.e. 23 dp below the
         // screen's middle: five chips (Simple) just fit there.
@@ -1033,8 +1039,9 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         leftColumn.orientation = LinearLayout.HORIZONTAL
         for (i in 0 until leftColumn.childCount) {
             val chip = leftColumn.getChildAt(i)
-            // Narrow chips: less padding, so "Adjust" and "eDR off" stay on one line with five in the row.
-            if (chip !== lookChip) chip.setPadding(a.dp(4), a.dp(9), a.dp(4), a.dp(9))
+            // Narrow chips: less padding, so "Adjust" stays on one line with five in the row.
+            val pad = a.dp(if (chip === lookChip) 8 else 4)
+            chip.setPadding(pad, a.dp(9), pad, a.dp(9))
             leftColumn.getChildAt(i).layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, if (chip === lookChip) 1.5f else 1f).apply {
                 if (i < leftColumn.childCount - 1) marginEnd = a.dp(6)
             }
@@ -1243,9 +1250,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
     private fun setLookCaption() {
         val name = a.currentView()?.let { a.plainName(it) } ?: ""
         val room = lookChip.width - lookChip.paddingLeft - lookChip.paddingRight
-        val wide = android.graphics.Paint(lookChip.paint).apply { typeface = Typeface.create(lookChip.typeface, Typeface.BOLD) }.measureText(name)
+        val wide = lookChip.paint.measureText(name)
         val fit = if (room > 0 && wide > room) (room / wide).coerceAtLeast(0.8f) else 1f
-        setCaption(lookChip, name, valueSize = fit, force = fit != lookFit)
+        if (fit != lookFit || lookChip.text.toString() != name) lookChip.text =
+            if (fit == 1f) name else android.text.SpannableString(name).apply { setSpan(android.text.style.RelativeSizeSpan(fit), 0, length, 0) }
+        lookChip.contentDescription = "Look: $name"
         lookFit = fit
     }
 
@@ -2013,9 +2022,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         }
         kit.setOn(edrChip, a.edrOn && a.edrAvailable())
         edrChip.isEnabled = a.edrAvailable()
-        // Five chips in the upright row (Simple): the lit chip says "on".
-        val short = upright && a.simple
-        edrChip.text = if (short) "eDR" else if (a.edrOn) "eDR  on" else "eDR  off"
+        // The lit chip says "on", in Simple and Pro alike.
+        edrChip.contentDescription = if (a.edrOn) "eDR, on" else "eDR, off"
         updateEvoChip()
         kit.setOn(adjustChip, adjustPanel.visibility == View.VISIBLE)
         resChip.text = if (a.effectiveSuperpixel()) "2K" else "4K"
@@ -2246,12 +2254,8 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val idle = a.evoIdle()
         kit.setOn(evoChip, a.evoOn && !idle)
         evoChip.alpha = if (idle) 0.6f else 1f
-        val short = upright && a.simple
-        val text = when {
-            !a.evoOn -> if (short) "EVO" else "EVO  off"
-            idle -> if (short) "EVO" else "EVO  paused"
-            else -> a.evoShift()?.let { (if (short) "%+.1f" else "EVO  %+.1f").format(it).replace('-', '−') } ?: if (short) "EVO" else "EVO  on"
-        }
+        evoChip.contentDescription = if (!a.evoOn) "EVO, off" else if (idle) "EVO, paused" else "EVO, on"
+        val text = (if (a.evoOn && !idle) a.evoShift() else null)?.let { "%+.1f".format(it).replace('-', '−') } ?: "EVO"
         if (evoChip.text.toString() != text) evoChip.text = text
     }
 
