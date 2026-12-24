@@ -673,9 +673,11 @@ class RecordingsActivity : Activity() {
     }.getOrDefault(30)
 
     private fun play(c: Clip) = runCatching {
-        startActivity(Intent(this, PlayerActivity::class.java).setData(c.uri)
+        // (The whole list goes along: the player swipes from clip to clip.)
+        startActivityForResult(Intent(this, PlayerActivity::class.java).setData(c.uri)
+            .putExtra(PlayerActivity.EXTRA_CLIPS, LongArray(clips.size) { android.content.ContentUris.parseId(clips[it].uri) })
             .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
-            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false)))
+            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false)), REQ_PLAY)
     }.onFailure { say("Can't play it: ${it.message}") }
 
     private fun share(c: Clip) {
@@ -703,6 +705,11 @@ class RecordingsActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_DELETE) load()
+        // Back from the player, which may have been swiped on: the clip it was at is in view.
+        if (requestCode == REQ_PLAY) data?.data?.let { at ->
+            val i = clips.indexOfFirst { it.uri == at }
+            list.post { if (i >= 0 && (i < list.firstVisiblePosition || i > list.lastVisiblePosition)) list.setSelection(i) }
+        }
         if (requestCode == REQ_DELETE_PHOTO) {
             val p = deleting
             deleting = null
@@ -1273,6 +1280,7 @@ class RecordingsActivity : Activity() {
         const val TAB_PICTURES = "pictures"
         private const val TAG = "AuthRec"
         private const val REQ_READ = 1
+        private const val REQ_PLAY = 4
         private const val REQ_DELETE = 2
         private const val REQ_DELETE_PHOTO = 3
         /** A clip's pane; the viewer's bars, darker: nothing blurs the photo behind them. */

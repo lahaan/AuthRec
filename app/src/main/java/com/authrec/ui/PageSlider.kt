@@ -31,6 +31,11 @@ import kotlin.math.sign
 internal class PageSlider(context: Context) : LinearLayout(context) {
     /** Left to right, all in one parent inside this view, which they fill. */
     var pages: List<View> = emptyList()
+        set(v) { field = v; count = v.size }
+    /** How many pages there are. With [pages] left empty the screen moves its own in [onMove] (the player's clips: hundreds, on three views). */
+    var count = 0
+    /** Whether a touch that starts now may turn the page. */
+    var turns: () -> Boolean = { true }
     /** Every step of a slide: where the screen is (0: on the first page, 0.5: halfway to the second). */
     var onMove: (Float) -> Unit = {}
     /** Another page was chosen; it's on its way in. */
@@ -54,9 +59,14 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
     /** This touch may still become a drag (it hasn't gone up or down, or got a second finger). */
     private var open = false
     private var dragging = false
+    /** A finger has hold of the pages. */
+    val touched get() = dragging
     /** Where the finger took hold: its x, and the place then (past the ends: as if it didn't resist). */
     private var grabX = 0f
     private var grabAt = 0f
+    /** The page shown or on its way in as the finger took hold, and the place then. */
+    private var heldPage = 0
+    private var heldAt = 0f
 
     // The slide after letting go: a spring that never swings past its page. Distance left after
     // t s: (a + b·t)·e^(-w·t).
@@ -70,7 +80,7 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
 
     /** To page [i], sliding there or at once. */
     fun goTo(i: Int, animate: Boolean) {
-        if (i !in pages.indices || dragging) return
+        if (i !in 0 until count || dragging) return
         if (animate && width > 0) return slideTo(i, speed(), SystemClock.uptimeMillis())
         choose(i)
         rest()
@@ -99,7 +109,7 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
                 downX = e.x
                 downY = e.y
                 dragging = false
-                open = pages.size > 1 && e.x >= edges.left && e.x < width - edges.right
+                open = count > 1 && turns() && e.x >= edges.left && e.x < width - edges.right
                 // Caught on its way: it stops under the finger, and nothing on it is tapped. (Nearly
                 // there it is let go on, or a quick tap after a swipe would do nothing; the tabs
                 // above always take a tap.)
@@ -147,6 +157,8 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
         sliding = false
         grabX = x
         grabAt = unresisted(at)
+        heldPage = page
+        heldAt = at
         parent?.requestDisallowInterceptTouchEvent(true)
     }
 
@@ -157,9 +169,10 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
         dragging = false
         val to = when {
             abs(v) < dp(FLICK_DP) -> at.roundToInt()
-            v > 0 -> floor(at).toInt() + 1
-            else -> ceil(at).toInt() - 1
-        }.coerceIn(pages.indices)
+            // On from the page that was on its way: flicks on each other's heels each count.
+            v > 0 -> if (at >= heldAt) heldPage + 1 else floor(at).toInt() + 1
+            else -> if (at <= heldAt) heldPage - 1 else ceil(at).toInt() - 1
+        }.coerceIn(0, (count - 1).coerceAtLeast(0))
         // Past the ends the page moves slower than the finger.
         val over = overshoot(unresisted(at))
         val give = if (over > 0f) (GIVE / (over * GIVE / REACH + 1f).let { it * it }) else 1f
@@ -168,20 +181,20 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
 
     // ---- The ends: they give way ever less, up to REACH of the width ----
 
-    private fun overshoot(p: Float) = maxOf(-p, p - pages.lastIndex, 0f)
+    private fun overshoot(p: Float) = maxOf(-p, p - (count - 1), 0f)
 
     private fun resisted(p: Float): Float {
         val over = overshoot(p)
         if (over <= 0f) return p
         val soft = REACH * (1f - 1f / (over * GIVE / REACH + 1f))
-        return if (p < 0) -soft else pages.lastIndex + soft
+        return if (p < 0) -soft else (count - 1) + soft
     }
 
     private fun unresisted(p: Float): Float {
         val soft = overshoot(p).coerceAtMost(REACH * 0.98f)
         if (soft <= 0f) return p
         val over = soft / (REACH - soft) * REACH / GIVE
-        return if (p < 0) -over else pages.lastIndex + over
+        return if (p < 0) -over else (count - 1) + over
     }
 
     // ---- The slide ----
@@ -199,7 +212,7 @@ internal class PageSlider(context: Context) : LinearLayout(context) {
             // speed without swinging past.
             w = (abs(v) / abs(from)).coerceIn(STIFFNESS, STIFFEST)
             v0 = v.coerceIn(-w * abs(from), w * abs(from))
-        } else if ((at <= 0f && v < 0f) || (at >= pages.lastIndex && v > 0f)) {
+        } else if ((at <= 0f && v < 0f) || (at >= (count - 1) && v > 0f)) {
             v0 = v.coerceIn(-OUTWARD, OUTWARD)
         }
         b = v0 + w * a
