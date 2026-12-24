@@ -167,6 +167,8 @@ class PlayerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // Only paused (the "Open with…" sheet over it), its surface stayed and nothing prepares it anew.
+        if (::video.isInitialized) tick.run()
         if (intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false) && poseListener.canDetectOrientation()) poseListener.enable()
     }
 
