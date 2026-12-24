@@ -52,8 +52,8 @@ balance, colour matrix, lens shading).
 **App**
 - Glass interface (or the Classic layout); Simple and Pro mode; the screen turns upright with the
   phone; as much or as little information over the image as you like
-- Gallery, a tap from the viewfinder: videos with Compress (HEVC / H.264 / AV1 on the CPU,
-  size-capped for grain), photos in a grid you pinch (grouped by date from a step out), RAW
+- Gallery, a tap from the viewfinder: videos play in the app (or open in another), with Compress
+  (HEVC / H.264 / AV1 on the CPU, size-capped for grain), photos in a grid you pinch (grouped by date from a step out), RAW
   beside its JPEG as one; swipe from one to the other, dates up the left side
 
 ## Status

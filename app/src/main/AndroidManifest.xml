@@ -65,6 +65,13 @@
             android:label="AuthRec Gallery"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- A clip from the gallery, the way up the phone is held. -->
+        <activity
+            android:name=".PlayerActivity"
+            android:exported="false"
+            android:label="AuthRec Player"
+            android:screenOrientation="behind"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
         <!-- The ISP source as a prototype (HLG from the camera's ISP + the look), adb only: see IspLabActivity. -->
         <activity
             android:name=".isp.IspLabActivity"

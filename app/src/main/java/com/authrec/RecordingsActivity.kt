@@ -68,7 +68,7 @@ import kotlin.math.abs
  * button (on the tab of the newest item) and from Settings → App → Gallery in either layout; the
  * camera is closed meanwhile.
  *
- * Videos: play (the phone's own player), share, compress and delete. Compress re-encodes a
+ * Videos: play ([PlayerActivity]), share, compress and delete. Compress re-encodes a
  * smaller copy on the CPU ([SoftwareTranscoder]: HEVC, H.264 or AV1); the original stays.
  * Pictures: a grid, pinched to see many small ones or a few large ([PhotoGrid]); a tap opens the
  * photo full screen (pinch or double-tap to zoom, swipe for the next, pinched small: back) with share, delete and "Open with…" (the phone's own viewer or editor). A DNG beside a
@@ -673,8 +673,10 @@ class RecordingsActivity : Activity() {
     }.getOrDefault(30)
 
     private fun play(c: Clip) = runCatching {
-        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(c.uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-    }.onFailure { say("No app to play videos: ${it.message}") }
+        startActivity(Intent(this, PlayerActivity::class.java).setData(c.uri)
+            .putExtra(LookEditorActivity.EXTRA_ORIENTATION, requestedOrientation)
+            .putExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, intent.getBooleanExtra(LookEditorActivity.EXTRA_FOLLOW_POSE, false)))
+    }.onFailure { say("Can't play it: ${it.message}") }
 
     private fun share(c: Clip) {
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
