@@ -569,7 +569,7 @@ internal class IspRenderer(
         val swapped = EGL14.eglSwapBuffers(egl.display, rec.surface)
         if (!rec.preroll) rec.slowestSwapMs = maxOf(rec.slowestSwapMs, (SystemClock.elapsedRealtimeNanos() - s0) / 1e6)
         egl.makeCurrent(windowSurface)
-        if (!swapped) encoderFailed(rec, "eglSwapBuffers failed")
+        if (!swapped) encoderFailed(rec, "eglSwapBuffers failed") else rec.recorder.frameGiven()
     }
 
     private fun encoderFailed(rec: Recording, why: String) {

@@ -408,7 +408,7 @@ class CameraActivity : Activity() {
         loadPrefs()
         installBundledLuts()
         installBundledPresets()
-        recordingLimits = RecordingCheck.load(this)?.also { r -> r.box?.let { encoderBox = it } }
+        recordingLimits = RecordingCheck.load(this)?.also { r -> checkedBox = r.box }
         // adb `settingssheet` on a fresh start: before the layout is built, so nothing is rebuilt for it.
         if (savedInstanceState == null && intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == false &&
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 && intent.hasExtra("settingssheet")) {
@@ -1239,7 +1239,7 @@ class CameraActivity : Activity() {
     private var rendererTenBit = false
     /** Bitrates offered for the current resolution: 2K needs far less (owner asked for 25 and 75). */
     internal fun bitrateOptions(): List<Int> {
-        val all = if (effectiveSuperpixel()) BITRATES_2K else BITRATES_4K
+        val all = if (effectiveSuperpixel() || !twoKOffered()) BITRATES_2K else BITRATES_4K
         val cap = recordingLimits?.maxMbps ?: 0
         return if (cap <= 0) all else all.filter { it <= cap * 1.1 }.ifEmpty { listOf(all.first()) }
     }
@@ -1254,11 +1254,13 @@ class CameraActivity : Activity() {
     internal fun cycleCleanup() = setCleanup((cleanup + 1) % 4)
     internal fun setCleanup(level: Int) {
         cleanup = level.coerceIn(0, 3)
+        Renderer.qualityTooMuch = false
         renderer?.cleanup = cleanup
         settingsChanged()
     }
     internal fun setNrFast(on: Boolean) {
         nrFast = on
+        Renderer.qualityTooMuch = false
         renderer?.nrFast = on
         settingsChanged()
     }
@@ -1331,7 +1333,6 @@ class CameraActivity : Activity() {
     private fun recordedSize(cam: RawCamera, twoK: Boolean): Pair<Int, Int> {
         val (fullW, fullH) = frameSize(cam, twoK)
         val (fitW, fitH) = Recorder.fitToEncoder(effectiveCodec().mime, fullW, fullH, capture.fps)
-        if (encoderBox == null && prefs.getBoolean(encoderBoxKey(), false)) encoderBox = 4096 to 2160
         return encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
     }
 
@@ -1356,8 +1357,14 @@ class CameraActivity : Activity() {
         return fourKValue
     }
 
-    /** 2K superpixel as set, or where 4K wouldn't record more ([fourKOffered]); the setting stays. */
-    internal fun effectiveSuperpixel() = superpixel || !fourKOffered()
+    /**
+     * Whether 2K superpixel, one pixel from each 2×2 of the sensor, still is about 2K on this lens. A small
+     * extra sensor records all it has instead: the Xiaomi 12's 5 MP macro made clips of 1296×972.
+     */
+    internal fun twoKOffered() = (camera?.info?.size?.width ?: 4096) >= 3000
+
+    /** 2K superpixel as set, or where 4K wouldn't record more ([fourKOffered]), not where it'd be far less than 2K ([twoKOffered]); the setting stays. */
+    internal fun effectiveSuperpixel() = (superpixel && twoKOffered()) || !fourKOffered()
 
     /**
      * The renderer and the bitrate follow [effectiveSuperpixel], which changes with the lens, frame
@@ -2995,7 +3002,7 @@ class CameraActivity : Activity() {
             SystemClock.elapsedRealtime() - lensHandoverMs > (if (inClip) 2000 else 900) &&
             SystemClock.elapsedRealtime() >= lensChangeHeldUntil
         if (mayChangeLens) {
-            val back = lensOrder().filter { !lenses[it].front }
+            val back = lensOrder().filter { lenses[it].zooms }
             val pos = back.indexOf(lensIndex)
             val longer = back.getOrNull(pos + 1)
             val shorter = back.getOrNull(pos - 1)
@@ -3378,6 +3385,7 @@ class CameraActivity : Activity() {
             EventLog.log("Colour clean-up off for this clip: $why")
             runOnUiThread { note("Colour clean-up off for this clip: the phone can't keep up") }
         }
+        r.onNrLighter = { why -> EventLog.log("Colour NR: Fast in place of Quality from here, $why") }
         if (recordingLimits?.tenBit == false) r.tenBitRecording = false
         rendererLens = lenses.getOrNull(lensIndex)?.key
         r.pacingLabel = rendererLens
@@ -3562,7 +3570,7 @@ class CameraActivity : Activity() {
 
     private fun applyRecordingLimits(r: RecordingCheck.Result) {
         recordingLimits = r
-        r.box?.let { encoderBox = it }
+        checkedBox = r.box
         if (!r.tenBit) renderer?.tenBitRecording = false
         if (bitrateMbps !in bitrateOptions()) setBitrate(bitrateOptions().last())
         updateUi()
@@ -3571,9 +3579,9 @@ class CameraActivity : Activity() {
     /** Forgets what the check (and failed recordings) found and checks again. */
     internal fun recheckRecording() {
         RecordingCheck.clear(this)
-        prefs.edit().apply { remove(encoderBoxKey()); VideoCodec.entries.forEach { remove(encoderPaceKey(it)) } }.apply()
+        prefs.edit().apply { VideoCodec.entries.forEach { remove(encoderPaceKey(it)); remove(encoderBoxKey(it)); remove(encoderBoxFromKey(it)) } }.apply()
         recordingLimits = null
-        encoderBox = null
+        checkedBox = null
         EventLog.log("Recording re-check requested")
         restartPipeline() // a fresh renderer finds its own 10-bit support again
         info.postDelayed({ startRecordingCheck() }, 3000)
@@ -3835,7 +3843,7 @@ class CameraActivity : Activity() {
         override fun run() {
             val rec = recorder
             if (!warmingUp || rec == null) return
-            if (!rec.producedOutput) {
+            if (!rec.producedOutput || rec.crawls()) {
                 // Nothing for it to put out: no frame has come yet (a lens only just opened, a camera service
                 // starting again). It gets its pre-roll once they do.
                 if (!rec.gotFrames) {
@@ -3846,16 +3854,19 @@ class CameraActivity : Activity() {
                 // Nothing from the encoder in the whole pre-roll: give it a second more, then take it
                 // as a size it doesn't take (Xiaomi 12 at 4096×3072: "Failed to configure w/h/f",
                 // frames swallowed, nothing out, while Android said the size was fine).
+                // Or it puts out three frames a second: that clip had 547 of 602 frames missing.
                 if (!preRollExtended) {
                     preRollExtended = true
+                    rec.countFromNow()
                     info.postDelayed(this, 1000)
                     return
                 }
-                if (retryAtFrameRate(rec, "it put out nothing at ${rec.width}x${rec.height}")) return
-                if (encoderBox == null) {
-                    encoderBox = 4096 to 2160
-                    prefs.edit().putBoolean(encoderBoxKey(), true).apply()
-                    EventLog.log("Encoder put out nothing at ${rec.width}x${rec.height}: retrying within 4096x2160")
+                val how = if (rec.producedOutput) "it only crawled along" else "it put out nothing"
+                // Larger than most phones take: that's it, and no pace helps (the Xiaomi 12's was tried at three).
+                val large = largeFrame(rec)
+                if (!large && retryAtFrameRate(rec, "$how at ${rec.width}x${rec.height}")) return
+                if (large || encoderBox == null) {
+                    limitEncoder("$how at ${rec.width}x${rec.height}: retrying")
                     retryAfterStop = true
                     stopRecording()
                     return
@@ -3905,13 +3916,39 @@ class CameraActivity : Activity() {
 
     /** One extra second of pre-roll for an encoder slow to start (see [commitRecording]). */
     private var preRollExtended = false
+    /** The frame the recording check found this phone's encoder to take at most, if any ([RecordingCheck]). */
+    private var checkedBox: Pair<Int, Int>? = null
     /**
-     * Set once an encoder silently failed on a larger frame: recordings fit inside it from then on,
-     * on this phone model for good (each new session rediscovered it, ~4 s lost on the first clip).
+     * What recordings have to fit inside: the check's limit, or [ENCODER_BOX] where a larger frame failed in a clip
+     * ([limitEncoder]) at the phone's present temperature.
      */
-    private var encoderBox: Pair<Int, Int>? = null
+    private val encoderBox: Pair<Int, Int>?
+        get() = checkedBox ?: ENCODER_BOX.takeIf { limitedFrom().let { it.isFinite() && !(batteryTempC < it) } }
 
-    private fun encoderBoxKey() = "encoderBox_${Build.MODEL}_${effectiveCodec().name}"
+    private fun encoderBoxKey(c: VideoCodec = effectiveCodec()) = "encoderBox_${Build.MODEL}_${c.name}"
+    private fun encoderBoxFromKey(c: VideoCodec = effectiveCodec()) = "encoderBoxFrom_${Build.MODEL}_${c.name}"
+
+    /** The battery temperature (°C) from which on larger frames are too much for this phone's encoder; 0: always, NaN: not that anybody knows. */
+    private fun limitedFrom(): Float = prefs.getFloat(encoderBoxFromKey(), Float.NaN).takeIf { it.isFinite() }
+        // Found by a version that didn't ask how warm it was, and kept for good: a cool phone gets another try.
+        ?: if (prefs.getBoolean(encoderBoxKey(), false)) ENCODER_COOL_C else Float.NaN
+
+    /**
+     * The encoder put out nothing for a frame larger than [ENCODER_BOX], or only crawled along ([Recorder.crawls]): clips stay
+     * inside that, on this phone model, whenever it is nearly as warm as now. The Xiaomi 12's takes 4096×3072
+     * at full speed while the phone is cool (its battery at 31–38 °C, a tester's six clips), and three or
+     * four frames a second of it at 40. A few degrees of room, as a clip warms the phone and
+     * can't change its size. One that fails on a cool phone never could.
+     */
+    private fun limitEncoder(what: String) {
+        val from = if (batteryTempC >= ENCODER_COOL_C) batteryTempC - ENCODER_ROOM_C else 0f
+        prefs.edit().putFloat(encoderBoxFromKey(), minOf(from, limitedFrom().takeIf { it.isFinite() } ?: from)).remove(encoderBoxKey()).apply()
+        EventLog.log("The encoder: $what within ${ENCODER_BOX.first}x${ENCODER_BOX.second}" +
+            if (from > 0f) ", as from %.1f °C on".format(java.util.Locale.US, from) else ", from now on")
+    }
+    private fun largeFrame(rec: Recorder) = debugRecSize == null && (rec.width > ENCODER_BOX.first || rec.height > ENCODER_BOX.second)
+    /** Whether 4K is smaller than it could be only because the phone is warm (for Settings). */
+    internal fun limitedByHeat() = checkedBox == null && limitedFrom() > 0f && encoderBox != null
 
     private fun commitNow() {
         warmingUp = false
@@ -3919,6 +3956,9 @@ class CameraActivity : Activity() {
         paceSuspected = false
         renderer?.commitRecording()
         ispRenderer?.commitRecording()
+        recorder?.countFromNow()
+        info.removeCallbacks(encoderWatch)
+        info.postDelayed(encoderWatch, 1500)
         recordStartMs = SystemClock.elapsedRealtime()
         pausedMs = 0L
         updateUi()
@@ -4027,7 +4067,8 @@ class CameraActivity : Activity() {
         updateUi()
         stopFrames { timing ->
             if (!cancelled) timing?.let { EventLog.log(it) }
-            rec.stop { result ->
+            val gaps = renderer?.gaps
+            rec.stop(discard = cancelled) { result ->
                 if (cancelled) {
                     EventLog.log("Recording cancelled during the pre-roll" + (why?.let { ": $it" } ?: ""))
                     runOnUiThread {
@@ -4053,8 +4094,67 @@ class CameraActivity : Activity() {
                     if (why != null || result.error != null) lastResult = msg else note(msg)
                     updateUi()
                     applyPose()
+                    if (retryAfterStop) { // the encoder fell behind: on in a new file ([encoderWatch])
+                        retryAfterStop = false
+                        if (resumed && result.error == null) {
+                            startRecording()
+                            note("This phone's video encoder fell behind at that size: the clip goes on in a second file, smaller")
+                        }
+                    } else if (why == null && result.error == null) gaps?.let { maybeSuggestLess(it, rec) }
                 }
             }
+        }
+    }
+
+    /**
+     * A clip with holes in it, and what would have helped, said once per lens and system version.
+     *
+     * The camera itself left frames out: fewer a second may be all it needs. The Xiaomi 12's 0.7x takes 32.8 ms to
+     * read its sensor out, of the 33.3 a frame has at 30 fps, and what the camera service then has to work out
+     * for the next one often comes too late: 2–4 % of the frames missing whatever the app does, 0.2 % at 24
+     * (2026-12-25). Or this phone didn't get through them: 4K with a look and dials baked in on the same phone,
+     * hot, 20 a second.
+     */
+    private fun maybeSuggestLess(gaps: Renderer.Gaps, rec: Recorder) {
+        val lens = lenses.getOrNull(lensIndex) ?: return
+        val fps = rec.config.fps
+        val all = gaps.camera + gaps.late + gaps.kept
+        // (A hot phone's camera leaves frames out on any lens: that says nothing about this one.)
+        if (recorder != null || photo || all < 5 * fps || batteryTempC >= TOO_WARM_TO_JUDGE_C) return
+        val lost = gaps.camera + gaps.late
+        fun once(what: String) = "gapHint_${what}_${lens.key}".let { key ->
+            (prefs.getString(key, null) != Build.FINGERPRINT).also { if (it) prefs.edit().putString(key, Build.FINGERPRINT).apply() }
+        }
+        if (gaps.late >= GAPS_WORTH_IT && gaps.late * 100 >= all * 3 && !effectiveSuperpixel() && twoKOffered()) {
+            if (!once("size")) return
+            EventLog.log("Suggested 2K: $lost of $all frames missing in 4K")
+            ui.showHint("This phone couldn't keep up: $lost of $all frames are missing. 2K superpixel is a quarter of the work.",
+                "Use 2K", onAction = { if (recorder == null && !superpixel) setSuperpixel(true) })
+        } else if (gaps.camera >= GAPS_WORTH_IT && gaps.camera * 100 >= all && fps > 24) {
+            if (!once("fps")) return
+            EventLog.log("Suggested 24 fps: the camera left out ${gaps.camera} of $all frames on ${lens.label} at $fps")
+            ui.showHint("The phone's camera left out ${gaps.camera} of $all frames: its ${lens.label.replace("x", "×")} lens can't quite keep up with $fps a second. 24 gives it more time.",
+                "Use 24 fps", onAction = { if (recorder == null) setFps(24) })
+        }
+    }
+
+    /**
+     * Every second and a half of a clip: an encoder that has fallen behind for good ([Recorder.crawls])
+     * at a size above what nearly every phone takes. What's there is saved, and the clip goes on in a new
+     * file at the size [encoderBox] now allows ([limitEncoder]).
+     */
+    private val encoderWatch: Runnable = object : Runnable {
+        override fun run() {
+            val rec = recorder ?: return
+            if (warmingUp || stopping) return
+            if (!rec.pauses.paused && rec.crawls() && (largeFrame(rec) || Recorder.debugCrawl > 0)) {
+                Recorder.debugCrawl = 0
+                limitEncoder("fell behind at ${rec.width}x${rec.height}: on in a new file")
+                retryAfterStop = true
+                return stopRecording("The encoder fell behind at ${rec.width}×${rec.height}: on in a new file")
+            }
+            rec.countFromNow()
+            info.postDelayed(this, 1500)
         }
     }
 
@@ -4252,7 +4352,6 @@ class CameraActivity : Activity() {
         val (fullW, fullH, keep) = ispFrame(cam)
         val recCodec = effectiveCodec()
         val (fitW, fitH) = Recorder.fitToEncoder(recCodec.mime, fullW, fullH, capture.fps)
-        if (encoderBox == null && prefs.getBoolean(encoderBoxKey(), false)) encoderBox = 4096 to 2160
         val (w, h) = encoderBox?.let { (bw, bh) -> Recorder.fitInside(fitW, fitH, bw, bh) } ?: (fitW to fitH)
         preRollExtended = false
         val turn = recordingRotation()
@@ -4911,7 +5010,11 @@ class CameraActivity : Activity() {
      * bakedview = false (view math per pixel instead of the baked view LUT, to compare),
      * recdebug = split | dropkey | bars | off (encoder output handling: deliver frames in pieces /
      * lose the first key frame; bars: colour bars in the recording; see Recorder),
-     * encpace = fps (`--ei`: the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = the usual),
+     * encpace = fps (`--ei`: the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = the usual; -1 = none),
+     * scaledshort = false (`--ez`: 4K clips on a phone whose encoder takes a smaller frame go the long way, as before 2026-12-25),
+     * encbox = off | °C (what's known of the encoder's trouble with frames larger than 4096×2160: forget it, or as if found
+     *   from that battery temperature on; 0 = always; see also fakeheat), enccrawl =
+     *   seconds (`--ei`: once, as if the encoder fell behind that far into a clip, whatever its size; 0 = off),
      * encbuffers = true|false (the encoder's buffers made ahead; false = one by one in the first draws, as before 2026-12-22),
      * open = settings | adjust | ae | iso | shutter | wb | fps | recordings (open that panel or
      * screen, for screenshots on phones that refuse injected taps),
@@ -4919,6 +5022,7 @@ class CameraActivity : Activity() {
      * slowframe = ms (`--ei`: each recorded frame takes that much longer, a hot phone's backlog; 0 = off),
      * nightiso = effective ISO where the night limit starts (`--ei`, until the next lens switch; 0 = off),
      * nrfast = true|false (`--ez`: colour NR's Fast variant instead of Quality),
+     * nrlighter = true|false (`--ez`: Fast in Quality's place, as where Quality turned out too much for the phone),
      * photo = true|false (`--ez`: Photo mode), cmd = photo (take one, in Photo mode), photoraw =
      * true|false (`--ez`: a DNG too), photoframes = burst length (`--ei`, 0 = default),
      * photomerge = false (`--ez`: no burst merge, to compare), photoalign = false (`--ez`: merged
@@ -4942,7 +5046,7 @@ class CameraActivity : Activity() {
      * until the process ends. On a running app the screen is rebuilt for it and the intent's other extras are dropped:
      * send them in a second command).
      */
-    private fun handleCommands(intent: Intent?) {
+    internal fun handleCommands(intent: Intent?) {
         // Launchers add their own extras (Xiaomi's sends e.g. "profile"); only adb-style intents
         // without the launcher category are commands.
         if (intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true) return
@@ -5033,6 +5137,7 @@ class CameraActivity : Activity() {
             renderer?.cleanup = cleanup
         }
         if (extras.containsKey("nrfast")) setNrFast(extras.getBoolean("nrfast"))
+        if (extras.containsKey("nrlighter")) Renderer.qualityTooMuch = extras.getBoolean("nrlighter")
         if (extras.containsKey("view")) {
             viewIndex = extras.getInt("view").coerceIn(0, views.lastIndex)
             applyView()
@@ -5127,6 +5232,11 @@ class CameraActivity : Activity() {
         if (extras.containsKey("sharecolour")) shareColour = extras.getBoolean("sharecolour").also { renderer?.shareColour = it }
         extras.getString("encopts")?.let { Recorder.debugOptions = if (it == "off") "" else it }
         if (extras.containsKey("encpace")) Recorder.debugPace = extras.getInt("encpace")
+        if (extras.containsKey("scaledshort")) renderer?.scaledShort = extras.getBoolean("scaledshort")
+        if (extras.containsKey("enccrawl")) Recorder.debugCrawl = extras.getInt("enccrawl")
+        extras.getString("encbox")?.let { v ->
+            prefs.edit().remove(encoderBoxKey()).apply { v.toFloatOrNull()?.let { putFloat(encoderBoxFromKey(), it) } ?: remove(encoderBoxFromKey()) }.apply()
+        }
         if (extras.containsKey("encbuffers")) Recorder.buffersAhead = extras.getBoolean("encbuffers")
         // Debug: pretend the battery is this hot (until the next real reading), e.g. fakeheat=47.5.
         if (extras.containsKey("fakeheat")) {
@@ -5267,6 +5377,14 @@ class CameraActivity : Activity() {
         private const val EDR_HINT_CLIP = 0.04f
         /** Digital zoom's limit on one lens. */
         internal const val MAX_ZOOM = 6f
+        /** What nearly every phone's video encoder takes. */
+        private val ENCODER_BOX = 4096 to 2160
+        /** An encoder that fails below this battery temperature isn't just too warm ([limitEncoder]). */
+        private const val ENCODER_COOL_C = 36f
+        private const val ENCODER_ROOM_C = 4f
+        /** Frames missing from a clip before anything is suggested ([maybeSuggestLess]); from this battery temperature on, nothing is. */
+        private const val GAPS_WORTH_IT = 5
+        private const val TOO_WARM_TO_JUDGE_C = 41.5f
         /** Share of the view in a look's hard steps from which softening is offered. */
         private const val SOFTEN_HINT_SHARE = 0.03f
         /** ± range of the EV slider. */

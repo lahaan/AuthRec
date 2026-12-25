@@ -1435,14 +1435,16 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         choice("Resolution", false, listOf("4K open gate" to false, "2K superpixel" to true), {
             val limit = a.fourKLimit()
             resNote.text = when {
+                !a.twoKOffered() -> "This lens has a small sensor: it records all of it, ${a.camera?.info?.size?.let { "${it.width}×${it.height}" }}."
                 limit == null -> ""
                 !a.fourKOffered() -> "This phone's video encoder takes ${limit.first}×${limit.second} at most here: 2K superpixel " +
                     "records that with a quarter of the work, so it's used instead of 4K."
+                a.limitedByHeat() -> "4K records at ${limit.first}×${limit.second} while the phone is this warm: at full size its video encoder falls behind."
                 else -> "4K records at ${limit.first}×${limit.second} on this phone (its video encoder's limit)."
             }
             resNote.visibility = if (resNote.text.isEmpty()) View.GONE else View.VISIBLE
             a.effectiveSuperpixel()
-        }, usable = { it || a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
+        }, usable = { if (it) a.twoKOffered() else a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
         // Where the picture comes from (the ISP source, feedback item 114): as in the flat list.
         val sourceNote = kit.label("", 11f, dim = true)
         choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
@@ -1625,14 +1627,16 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         videoRows += choice("Resolution", false, listOf("4K open gate" to false, "2K superpixel" to true), {
             val limit = a.fourKLimit()
             resNote.text = when {
+                !a.twoKOffered() -> "This lens has a small sensor: it records all of it, ${a.camera?.info?.size?.let { "${it.width}×${it.height}" }}."
                 limit == null -> ""
                 !a.fourKOffered() -> "This phone's video encoder takes ${limit.first}×${limit.second} at most here: 2K superpixel " +
                     "records that with a quarter of the work, so it's used instead of 4K."
+                a.limitedByHeat() -> "4K records at ${limit.first}×${limit.second} while the phone is this warm: at full size its video encoder falls behind."
                 else -> "4K records at ${limit.first}×${limit.second} on this phone (its video encoder's limit)."
             }
             resNote.visibility = if (resNote.text.isEmpty()) View.GONE else View.VISIBLE
             a.effectiveSuperpixel()
-        }, usable = { it || a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
+        }, usable = { if (it) a.twoKOffered() else a.fourKOffered() }, note = resNote) { a.setSuperpixel(it) }
         val sourceNote = kit.label("", 11f, dim = true)
         videoRows += sourceNote
         videoRows += choice("Source", true, CameraActivity.Source.entries.map { it.label to it }, {
@@ -1874,10 +1878,10 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         val cur = a.lenses.getOrNull(a.lensIndex) ?: return
         val own = a.lensFactor(cur)
         // With "Zoom changes lens" the drum runs over every back lens; else over this one's zoom only.
-        val all = a.zoomLens && !cur.front && rulerMarks.size > 1
+        val all = a.zoomLens && cur.zooms && rulerMarks.size > 1
         val from = if (all) rulerMarks.minOf { it.first } else own
         val to = (if (all) rulerMarks.maxOf { it.first } else own) * CameraActivity.MAX_ZOOM
-        zoomRuler.set(a.zoomTotal(), a.zoomEquivMm(), from, to, if (cur.front) emptyList() else rulerMarks)
+        zoomRuler.set(a.zoomTotal(), a.zoomEquivMm(), from, to, if (cur.zooms) rulerMarks else emptyList())
     }
 
     private fun rebuildLenses() {
@@ -1904,7 +1908,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         lensColumn.reset()
         lensColumn.removeAllViews()
         lensChips.clear()
-        rulerMarks = order.map { factorOf(label(it)) to lensChipText(label(it)) }
+        rulerMarks = order.filter { it < 0 || a.lenses[it].zooms }.map { factorOf(label(it)) to lensChipText(label(it)) }
         val imgBottom = side + imageW  // upright: the image's lower edge
         if (order.isEmpty()) {
             lensColumn.background = null
@@ -2026,11 +2030,11 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         edrChip.contentDescription = if (a.edrOn) "eDR, on" else "eDR, off"
         updateEvoChip()
         kit.setOn(adjustChip, adjustPanel.visibility == View.VISIBLE)
-        resChip.text = if (a.effectiveSuperpixel()) "2K" else "4K"
+        resChip.text = if (!a.twoKOffered()) "Full" else if (a.effectiveSuperpixel()) "2K" else "4K"
         // Beside the image its place is kept in Pro and Photo, so the chips above it don't move
         // when the mode changes (they jumped half a chip: QA, 2026-11-13).
         resChip.visibility = if (a.simple) View.VISIBLE else if (upright) View.GONE else View.INVISIBLE
-        resChip.isEnabled = !busy && a.fourKOffered()
+        resChip.isEnabled = !busy && a.fourKOffered() && a.twoKOffered()
         settingsChip.isEnabled = !busy
         kit.setOn(settingsChip, settingsSheet.visibility == View.VISIBLE)
         if (busy && settingsSheet.visibility == View.VISIBLE) settingsSheet.visibility = View.GONE

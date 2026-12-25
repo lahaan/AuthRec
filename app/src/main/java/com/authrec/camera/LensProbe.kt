@@ -48,7 +48,11 @@ data class Lens(
     val zoomRatio: Float = 1f,
     /** The HAL only streams this physical lens's RAW with another stream on the logical camera. */
     val logicalStream: Boolean = false,
+    /** The nearest it focuses, in dioptres (33: 3 cm); 0: its focus is fixed; NaN: saved before this was asked. */
+    var closest: Float = Float.NaN,
 ) {
+    /** The zoom may hand over to it; a macro or a small extra sensor has its own button only ([LensProbe.nameAll]). */
+    var zooms = true
     /** The id whose characteristics describe this sensor. */
     val sensorId get() = physicalId ?: openId
     val key get() = if (physicalId != null) "$openId/$physicalId" else openId
@@ -56,6 +60,7 @@ data class Lens(
     fun toJson() = JSONObject().put("openId", openId).put("physicalId", physicalId ?: JSONObject.NULL)
         .put("front", front).put("equiv", equivFocalMm.toDouble()).put("w", rawWidth).put("h", rawHeight).put("label", label)
         .put("zoom", zoomRatio.toDouble()).put("logicalStream", logicalStream)
+        .apply { if (closest.isFinite()) put("closest", closest.toDouble()) }
 
     companion object {
         fun fromJson(j: JSONObject) = Lens(
@@ -63,6 +68,7 @@ data class Lens(
             j.getBoolean("front"), j.getDouble("equiv").toFloat(), j.getInt("w"), j.getInt("h"), j.getString("label"),
             j.optDouble("zoom", 1.0).toFloat(),
             j.optBoolean("logicalStream", false),
+            j.optDouble("closest").toFloat(),
         )
     }
 }
@@ -102,9 +108,14 @@ class LensProbe(private val context: Context) {
         if (prefs.getString("fingerprint", null) != Build.FINGERPRINT || prefs.getInt("version", 0) != VERSION) return null
         val arr = JSONArray(prefs.getString("lenses", null) ?: return null)
         return List(arr.length()) { Lens.fromJson(arr.getJSONObject(it)) }.takeIf { it.isNotEmpty() }?.also { saved ->
-            // Saved by a version that wrote them in the phone's language ("2,6x"), which nothing could read back as a number.
-            saved.forEach { it.label = it.label.replace(',', '.').replace(".0x", "x") }
-            distinctLabels(saved)
+            if (saved.any { it.closest.isNaN() }) {
+                saved.forEach { l ->
+                    if (l.closest.isNaN()) l.closest = runCatching { closestFocus(cm.getCameraCharacteristics(l.sensorId)) }.getOrDefault(0f)
+                }
+                prefs.edit().putString("lenses", JSONArray(saved.map { it.toJson() }).toString()).apply()
+            }
+            // Named anew, not as they were saved: before 1.0.3 in the phone's language ("2,6x", which nothing could read back), and macros as zoom factors.
+            nameAll(saved)
         }
     }
 
@@ -230,7 +241,7 @@ class LensProbe(private val context: Context) {
                 results.put("${old.key}: kept from the previous scan (its test failed this time)")
                 EventLog.log("Lens scan: keeping ${old.key} from the previous scan although its test failed")
             }
-            label(working)
+            nameAll(working)
             results.put("scan took ${stamp()}")
             EventLog.log("Lens scan done in ${stamp()}: " + working.joinToString { "${it.label} (${it.key}${zoomNote(it)})" })
             prefs.edit()
@@ -294,7 +305,7 @@ class LensProbe(private val context: Context) {
         val sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
         val equiv = focal * 43.27f / hypot(sensor.width, sensor.height)
         val front = c.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT
-        return Lens(openId, physicalId, front, equiv, size.width, size.height)
+        return Lens(openId, physicalId, front, equiv, size.width, size.height, closest = closestFocus(c))
     }
 
     /** Zoom routes are kept alongside the direct route to the same sensor: they behave differently. */
@@ -531,27 +542,53 @@ class LensProbe(private val context: Context) {
         return mean to sqrt((sumSq / n - mean * mean).coerceAtLeast(0.0))
     }
 
-    /** Back lenses as zoom factors relative to the main (≈24 mm eq) lens; front is "Front". */
-    private fun label(lenses: List<Lens>) {
-        val back = lenses.filter { !it.front }
-        val main = back.minByOrNull { abs(it.equivFocalMm - 24f) }?.equivFocalMm ?: 24f
-        lenses.forEach { l ->
-            l.label = if (l.front) "Front" else "%.1fx".format(java.util.Locale.US, l.equivFocalMm / main).replace(".0x", "x")
-            // A direct route to a sensor that also has a zoom route is the backup (contrast AF).
-            if (l.zoomRatio == 1f && l.physicalId == null && lenses.any { it.zoomRatio != 1f && it.physicalId == l.openId }) {
-                l.label += " (backup AF)"
-            }
-        }
-        distinctLabels(lenses)
-    }
-
     companion object {
+        /** From here on a lens is for things right in front of it (dioptres: 20 is 5 cm). Main lenses and telephotos stop at 5–12. */
+        private const val MACRO_FROM = 20f
+        /** A longer lens is worth zooming to if it draws things this much finer than the main lens. */
+        private const val FINER = 1.4f
+
+        /**
+         * Names back lenses by their zoom factor relative to the main (≈24 mm eq) one, the front
+         * one "Front", and says which the zoom may go to ([Lens.zooms]).
+         *
+         * Many phones have a third camera that only looks like a telephoto by its focal length: the
+         * Xiaomi 12's "2.1x" is a 5 MP macro. Two things tell, whatever the phone. It focuses
+         * nearer than about 5 cm, and isn't wider than the main lens (some ultrawides focus as near,
+         * the 15 Ultra's for one): that is a macro, and called so. And it draws things hardly
+         * finer than the main lens's picture enlarged to the same view (× 1.3 there, where a real 2.6x has × 2.6),
+         * from a far smaller sensor: then the zoom goes on in the main lens's picture, and the lens is there for its button. This
+         * also catches the 2 MP extras that report no focus distance.
+         */
+        fun nameAll(lenses: List<Lens>) {
+            val main = lenses.filter { !it.front }.minByOrNull { abs(it.equivFocalMm - 24f) }
+            lenses.forEach { l ->
+                val times = l.equivFocalMm / (main?.equivFocalMm ?: 24f)
+                val finer = times * l.rawWidth / (main?.rawWidth ?: l.rawWidth)
+                val macro = !l.front && l !== main && times >= 0.95f && l.closest >= MACRO_FROM
+                l.zooms = !l.front && !macro && (l === main || times < 0.95f || finer >= FINER)
+                l.label = when {
+                    l.front -> "Front"
+                    macro -> "Macro"
+                    else -> "%.1fx".format(java.util.Locale.US, times).replace(".0x", "x")
+                }
+                // A direct route to a sensor that also has a zoom route is the backup (contrast AF).
+                if (l.zoomRatio == 1f && l.physicalId == null && lenses.any { it.zoomRatio != 1f && it.physicalId == l.openId }) {
+                    l.label += " (backup AF)"
+                }
+            }
+            distinctLabels(lenses)
+        }
+
+        private fun closestFocus(c: CameraCharacteristics) =
+            c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)?.takeIf { it.isFinite() } ?: 0f
+
         /**
          * Back lenses that came out with the same label get their megapixels on all but the largest:
          * the POCO M6 Pro's main lens and its 2 MP one (same field of view) were both "1x"
          * (diagnostics 2026-11-07). Applied to saved lenses too, so no rescan is needed.
          */
-        fun distinctLabels(lenses: List<Lens>) {
+        private fun distinctLabels(lenses: List<Lens>) {
             lenses.filter { !it.front && " " !in it.label }.groupBy { it.label }.values.filter { it.size > 1 }.forEach { same ->
                 val largest = same.maxBy { it.rawWidth.toLong() * it.rawHeight }
                 same.filter { it !== largest }.forEach { l ->

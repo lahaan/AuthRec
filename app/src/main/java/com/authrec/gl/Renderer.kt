@@ -735,6 +735,8 @@ class Renderer(
      * frames took longer than the frame interval; the argument says why, for the event log.
      */
     @Volatile var onNrShed: ((String) -> Unit)? = null
+    /** Called (on the GL thread) when colour NR's Quality turns out too much for this phone ([qualityTooMuch]); why, for the event log. */
+    @Volatile var onNrLighter: ((String) -> Unit)? = null
 
     /**
      * [cleanup] as the pipeline runs it: without colour NR once a recording had to shed it. Photo
@@ -757,7 +759,7 @@ class Renderer(
     private var frameFast = false
     private fun readNr() {
         frameCleanup = cleanup
-        frameFast = nrFast
+        frameFast = nrFast || qualityTooMuch
     }
     /** Colour NR as it runs now: 0 none, 1 Quality, 2 Fast. */
     private fun nrNow() = if (activeCleanup() < 2) 0 else if (fastNr()) 2 else 1
@@ -1133,6 +1135,8 @@ class Renderer(
         var takenOverNs = 0L
         /** Taken off another lens, and no frame of this one's recorded yet. */
         var carriesOn = false
+        /** Another lens began this clip. */
+        var lensChanged = false
         /** This lens's sensor clock minus the clip's first lens's (0 when both run on the phone's boot time). */
         var clockOffsetNs = 0L
         /** The clip's frames, how many preview frames were drawn meanwhile (a choppy viewfinder shows here), and their total time on this thread. */
@@ -1200,6 +1204,7 @@ class Renderer(
         fun carryOn(from: Recording) {
             preroll = false
             carriesOn = true
+            lensChanged = true
             originNs = from.originNs
             firstTimestamp = from.firstTimestamp
             shiftNs = from.shiftNs
@@ -1409,8 +1414,10 @@ class Renderer(
         if (moved == null) recorder.makeBuffers()
         if (!direct) EventLog.log("Recording through a second GL context (${if (tenBit) 10 else 8}-bit recording, " +
             "${egl.recordableBits}-bit main config)")
-        // Narrower than the image (an encoder that takes less): develop at that size instead.
-        val scaled = !superpixel && outW < w * 0.95f
+        // Narrower than the image (an encoder that takes less): the long way develops at that size instead. The
+        // short way does the whole image and has it drawn smaller, as a zoomed clip's is: the finer picture, and
+        // in a fraction of the time (Xiaomi 12, 2880×2160 from 4096×3072: 36 ms a frame the long way).
+        val scaled = !superpixel && outW < w * 0.95f && !(scaledShort && quadsServe(bakeLut))
         releaseScaled()
         if (scaled) {
             scW = outW
@@ -1510,6 +1517,12 @@ class Renderer(
         }
     }
 
+    /** What a clip lacks: frames the [camera] never sent, frames left out here to catch up ([late]); and those it has ([kept]). */
+    class Gaps(val camera: Int, val late: Int, val kept: Int)
+    /** Of the clip that ended last, if one lens made all of it; for [stopRecording]'s answer. */
+    @Volatile var gaps: Gaps? = null
+        private set
+
     /** Ends the pre-roll: the next frame is where the clip starts (its key frame follows soon after). */
     fun commitRecording() = post { recording?.commitPending = true }
 
@@ -1518,6 +1531,7 @@ class Renderer(
      * with a line about the recording's frame timing (see [Recording.timingSummary]).
      */
     fun stopRecording(onStopped: (String?) -> Unit) = handler.post {
+        gaps = null
         if (released) return@post onStopped(null)
         val summary = recording?.let {
             if (!it.failed) {
@@ -1525,6 +1539,7 @@ class Renderer(
                 egl.destroySurface(it.surface)
                 if (it.ownContext) egl.destroyContext(it.context)
             }
+            gaps = if (it.failed || it.clipFrames == 0 || it.lensChanged) null else Gaps(it.dropped - it.skipped, it.skipped, it.clipFrames)
             it.timingSummary()
         }
         recording = null
@@ -1681,6 +1696,7 @@ class Renderer(
                 processed++
                 drawView(null)
                 notePacing(ts, pick)
+                watchFinder(ts, pick, (SystemClock.elapsedRealtimeNanos() - t0) / 1e6)
             }
         }
         if (processed == 0) return
@@ -1738,6 +1754,47 @@ class Renderer(
         }
         pacingLastTs = timestamp
         pacingLastDrawNs = now
+    }
+
+    /** The viewfinder's last frames between clips, for [watchFinder]: since when, the last, how many, and the camera's passed over. */
+    private var finderSince = 0L
+    private var finderLast = 0L
+    private var finderShown = 0
+    private var finderSkipped = 0
+    private var finderMs = 0.0
+    private var finderSlow = 0
+
+    /**
+     * Between clips, with colour NR's Quality: whether the viewfinder keeps up with the camera. The frame of [timestamp] was
+     * just shown after [ms] of work, [skipped] before it passed over. Behind for two spans of three
+     * seconds in a row, and Fast takes over ([qualityTooMuch]).
+     */
+    private fun watchFinder(timestamp: Long, skipped: Int, ms: Double) {
+        val apart = timestamp - finderLast > 500_000_000L // the first of all, after a clip, after a trial
+        if (apart || nrNow() != 1) finderSlow = 0
+        if (apart || finderShown == 0 || nrNow() != 1) {
+            finderSince = timestamp
+            finderLast = timestamp
+            finderShown = 1
+            finderSkipped = 0
+            finderMs = 0.0
+            return
+        }
+        finderLast = timestamp
+        finderShown++
+        finderSkipped += skipped
+        finderMs += ms
+        val all = finderShown + finderSkipped
+        if (all < FINDER_SPAN) return
+        val interval = (timestamp - finderSince) / 1e6 / (all - 1)
+        val mean = finderMs / (finderShown - 1)
+        finderSlow = if (finderSkipped > all * 0.06 || mean > 0.9 * interval) finderSlow + 1 else 0
+        if (finderSlow == 2) {
+            finderSlow = 0
+            qualityTooMuch = true
+            onNrLighter?.invoke("the viewfinder showed $finderShown of $all frames, %.0f ms each".format(mean))
+        }
+        finderShown = 0
     }
 
     /** Draws the preview of the frame just developed (if there's a screen to draw on). */
@@ -1944,6 +2001,7 @@ class Renderer(
             !pipeTiming && mean > 1.25 * rec.frameNs / 1e6 -> "frames took %.0f ms on average (%.0f ms between frames)".format(mean, rec.frameNs / 1e6)
             else -> return
         }
+        if (nrNow() == 1) qualityTooMuch = true // the next clip, and the viewfinder, with Fast
         rec.nrShed = true
         onNrShed?.invoke(why)
     }
@@ -2088,7 +2146,7 @@ class Renderer(
             GLES30.glWaitSync(it, 0, GLES30.GL_TIMEOUT_IGNORED)
             GLES30.glDeleteSync(it)
         }
-        if (!swapped) encoderSurfaceFailed(rec, "eglSwapBuffers failed: 0x%x".format(swapError))
+        if (!swapped) encoderSurfaceFailed(rec, "eglSwapBuffers failed: 0x%x".format(swapError)) else rec.recorder.frameGiven()
     }
 
     /**
@@ -2528,7 +2586,7 @@ class Renderer(
     private fun takeRaw(image: Image) {
         rawCame = System.nanoTime()
         rawSource = rawTex
-        if ((quadFrame || quadSuper || quadHalf) && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers(image)) {
+        if ((quadFrame || quadSuper || quadHalf) && !rawCopy && !quadCheck && knockNow and (1 or KNOCK_RAW_COPY) == 0 && readsCameraBuffers(image) && !copiedInClip()) {
             val tex = rawBuffers?.take(image) ?: 0
             if (tex != 0) {
                 rawSource = tex
@@ -2583,6 +2641,38 @@ class Renderer(
         if (++rawTried < RAW_TRIES * 3) return
         // On a par it still pays: a copy keeps other threads busy too.
         rawDecided(rawTook[1] < rawTook[0] * 1.25, "the same RAW, %.1f ms a frame, copied %.1f".format(rawTook[1] / 1e6, rawTook[0] / 1e6))
+    }
+
+    /** As [rawVerdict], while a clip is made; null: not known on this phone yet. */
+    private var rawInClip: Boolean? = null
+    private var rawTurns = 0
+    private val rawClipTook = List(2) { ArrayList<Long>() }
+
+    /**
+     * Whether this frame of a clip is copied all the same. Clips have a verdict of their own: between clips, at
+     * idle clocks, the Xiaomi 12 took 23 ms to copy its 0.7x's RAW and 7 to hand over the buffer; in
+     * a clip it copied in 4, and the buffer took 17, the driver putting its rows (4208 px, no multiple of 64
+     * bytes) in order at the first draw: 22 ms a frame instead of 7, and a viewfinder that skipped. So the
+     * first clip takes turns, [RAW_TURN] frames each, and the quicker way stays.
+     */
+    private fun copiedInClip(): Boolean {
+        if (recording == null) return false
+        if (rawInClip == null) rawInClip = trials.verdict("$rawKey, in a clip")
+        return rawInClip?.not() ?: (rawTurns++ / RAW_TURN % 2 == 0)
+    }
+
+    /** All that reads this frame's RAW has been handed to the GPU: what came before counts to the way it took. */
+    private fun rawRead() {
+        if (recording == null || rawInClip != null || rawVerdict != true || rawCopy || rawCame == 0L) return
+        // (The first of a turn sets things up for the others; the clip's first frames have the encoder to wait for.)
+        if (rawTurns <= RAW_TURN || rawTurns % RAW_TURN == 1) return
+        rawClipTook[if (rawSource == rawTex) 0 else 1] += System.nanoTime() - rawCame
+        if (rawClipTook.any { it.size < RAW_TURN * 2 }) return
+        val (copied, handed) = rawClipTook.map { it.sorted()[it.size / 2] / 1e6 }
+        val used = handed < copied * 1.25
+        rawInClip = used
+        trials.decided("$rawKey, in a clip", used)
+        EventLog.log("The camera's buffers as textures (${w}x$h) in a clip: %.1f ms a frame, copied %.1f: ".format(handed, copied) + if (used) "no copies" else "RAW is copied there")
     }
 
     private fun rawDecided(used: Boolean, why: String) {
@@ -2772,6 +2862,15 @@ class Renderer(
         }
     }
 
+    /** Whether a full-size clip begun now has its frames go the short way: tried on this phone, with these settings, and found the same. */
+    private fun quadsServe(bakeLut: Boolean): Boolean {
+        val nr = nrNow()
+        return quadsOn && QuadPart.ALL !in quadsOut && quadVerdict(QuadKind.FINDER) == true && (nr == 0 || quadsWithNr()) &&
+            quadVerdict(if (!bakeLut) QuadKind.LOG else if (finishOn()) QuadKind.DIALS else QuadKind.VIEW, nr = nr) == true
+    }
+    /** Debug (adb scaledshort=false): clips smaller than the image go the long way, as before 2026-12-25. */
+    @Volatile var scaledShort = true
+
     /**
      * The viewfinder with colour NR is [quadsForHalf]'s. Where that isn't to be, it goes the short way without colour NR for the
      * seconds it takes to try the camera's own buffers ([tryCameraBuffer]): full-size clips read those too.
@@ -2811,6 +2910,7 @@ class Renderer(
         quadDials = dials
         superpixel(q, meta, prepWb, colour, rec.bakeLut, dials, spViewTex, fine = !rec.recorder.config.codec.tenBit || quadMap(rec) == null) {
             if (rawSource != rawTex) rawBuffers?.given() // nothing after this reads it
+            rawRead()
             stage(2)
         }
         stage(3)
@@ -2860,6 +2960,7 @@ class Renderer(
         Gl.check("the short way's first pass")
         if (rawSource != rawTex) rawBuffers?.given()
         rawHanded()
+        rawRead()
         true
     } catch (e: Exception) {
         if (rawSource != rawTex && rawVerdict == null) { // while the camera's buffers are being tried: give up those, not this
@@ -2938,6 +3039,7 @@ class Renderer(
         if (knockNow and 2 == 0) quadPrep(q, meta, prepWb)
         if (rawSource != rawTex) rawBuffers?.given() // nothing after this reads it
         rawHanded()
+        rawRead()
         stage(2)
         if (nr != null) {
             updateColourChange(prepWb, meta, q)
@@ -3078,6 +3180,7 @@ class Renderer(
                 quadCompileNs = 0
             }
             val (kind, onLook, nr) = quadUntried() ?: return
+            finderLast = 0L // a trial holds this thread: no time to judge the viewfinder by
             if (onLook == QuadLook.BAKED && !bakedNow()) return // on its way
             val name = quadName(kind, onLook, nr)
             if (!trials.begin(name)) {
@@ -3395,8 +3498,12 @@ class Renderer(
     }
     private var historyFast = false
 
-    /** For a lens that doesn't report SENSOR_NOISE_PROFILE: roughly the X14 main camera's, by ISO. */
-    private fun fallbackNoise(iso: Int): Pair<Float, Float> = (iso * 6.6e-7f) to (iso * iso * 1.2e-12f)
+    /**
+     * For a lens that doesn't report SENSOR_NOISE_PROFILE: by ISO, roughly what the Xiaomi 12's main camera and 0.7x
+     * report (1.8–2.0e-6, 6.8–7.8e-12). It was the X14 main camera's, a third of that; but it's small
+     * extra sensors that report none: the 12's macro measured over four times that one (2026-12-25).
+     */
+    private fun fallbackNoise(iso: Int): Pair<Float, Float> = (iso * 1.9e-6f) to (iso * iso * 7.3e-12f)
 
     private fun releaseHistory() {
         if (blocksTex != 0) {
@@ -4503,23 +4610,28 @@ class Renderer(
     }
 
     /**
-     * Grabs the clean log image of the next frame at [width] px wide (8-bit is plenty for
-     * previewing a look). [onFrame] runs on the GL thread.
+     * Grabs the clean log image of the next frame at about [width] px wide (8-bit is plenty for
+     * previewing a look): a whole share of the image. 1000 px out of 2048 averaged four pixels here and read one
+     * there, in turns every 21 px, so the noise of a dark frame stood in a grid (Xiaomi 12, 2026-12-25).
+     * [onFrame] runs on the GL thread.
      */
     fun captureLogFrame(width: Int, onFrame: (Bitmap) -> Unit) = post { pendingLogCapture = width to onFrame }
 
     /** Set on the GL thread; the next processed frame writes the log image and hands it over. */
     private var pendingLogCapture: Pair<Int, (Bitmap) -> Unit>? = null
 
-    private fun deliverLogCapture(width: Int, onFrame: (Bitmap) -> Unit) {
-        val height = width * h / w
+    private fun deliverLogCapture(about: Int, onFrame: (Bitmap) -> Unit) {
         if (quadFrame) quadPath!!.drawInto(logTex, quadColour!!, view = false, null)
+        val image = developTarget()
+        val share = (image.width / about.toFloat()).roundToInt().coerceAtLeast(1)
+        val width = image.width / share
+        val height = image.height / share
         val tex = Gl.texture2D(GLES30.GL_RGBA8, width, height, linear = true)
         val fbo = IntArray(1).also { GLES30.glGenFramebuffers(1, it, 0) }[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex, 0)
         GLES30.glViewport(0, 0, width, height)
-        drawTexture(developTarget().log, rotationQuarterTurns = 0)
+        drawTexture(image.log, rotationQuarterTurns = 0)
         val pixels = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
         GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -4642,6 +4754,15 @@ class Renderer(
         private const val NIGHT_REF_NS = 20_000_000f
         const val NIGHT_KNEE_ISO = 3200f
         private const val NIGHT_SLOPE = 0.5f
+        /**
+         * Colour NR's Quality has been too much for this phone's GPU, in the viewfinder ([watchFinder]) or in a
+         * clip ([watchBudget]): Fast runs in its place until the setting is touched or the app starts
+         * anew. A warm Xiaomi 12 spent 93–99 % of its GPU on the viewfinder alone with Quality, at 27 frames a
+         * second; 56–71 % with Fast, at 30 (2026-12-25).
+         */
+        @Volatile var qualityTooMuch = false
+        /** Camera frames [watchFinder] judges by at a time. */
+        private const val FINDER_SPAN = 90
         /** Frames over which a recording's frame time is averaged (see watchBudget), and those skipped first. */
         private const val BUDGET_WINDOW = 15
         private const val BUDGET_SKIP = 10
@@ -4670,6 +4791,8 @@ class Renderer(
         @Volatile var quadStore: android.content.SharedPreferences? = null
         /** Frames whose RAW is compared before the camera's buffers are used as they are. */
         private const val RAW_TRIES = 24
+        /** In a clip: so many frames one way, then as many the other. */
+        private const val RAW_TURN = 4
         /** Frames taken from the reader at most (it has 12; the camera needs some, the GPU a few): preview, recording. */
         private const val MAX_PENDING = 4
         private const val MAX_PENDING_RECORDING = 8

@@ -16,12 +16,14 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.util.LruCache
@@ -55,6 +57,7 @@ import com.authrec.ui.PhotoGrid
 import com.authrec.ui.PhotoView
 import com.authrec.ui.UiKit
 import com.authrec.ui.dp
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -106,6 +109,9 @@ class RecordingsActivity : Activity() {
     private var jobClip: Uri? = null
     private var jobProgress = 0f
     private var jobCooling = false
+    /** When the job began, moved on by the time it stood still to cool ([jobLeft]). */
+    private var jobSince = 0L
+    private var jobStoodSince = 0L
     private val busy get() = job != null || softJob != null
 
     private fun cancelJob() {
@@ -181,7 +187,7 @@ class RecordingsActivity : Activity() {
         }
         content.goTo(if (intent.getStringExtra(EXTRA_TAB) == TAB_PICTURES) 1 else 0, animate = false)
         loadAmbient()
-        if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
+        if (seesAll() ||
             getSharedPreferences("authrec", MODE_PRIVATE).getBoolean("askedVideoAccess", false)) {
             load()
         } else {
@@ -197,7 +203,25 @@ class RecordingsActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        if (requestCode == REQ_READ) load()
+        if (requestCode != REQ_READ) return
+        // Asked for by hand, and Android doesn't even ask any more: only its own settings can give it now.
+        if (askedByHand && !seesAll() && !shouldShowRequestPermissionRationale(Manifest.permission.READ_MEDIA_VIDEO)) runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+        askedByHand = false
+        load()
+    }
+
+    /** Android shows the app every clip in the folder, not only this install's and what the user picked. */
+    private fun seesAll() = checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+    private var askedByHand = false
+
+    /** At the list's foot while it can't show all there may be: clips from before a reinstall just seemed gone. */
+    private lateinit var olderClips: TextView
+
+    private fun askForOlder() {
+        askedByHand = true
+        requestPermissions(arrayOf(Manifest.permission.READ_MEDIA_VIDEO), REQ_READ)
     }
 
     override fun onResume() {
@@ -208,7 +232,7 @@ class RecordingsActivity : Activity() {
     /** Back from another app (the player, an editor, the phone's own gallery): what it deleted or added there. */
     override fun onRestart() {
         super.onRestart()
-        if (query() != clips) loadVideos()
+        if (query() != clips || seesAll() == (list.footerViewsCount > 0)) loadVideos()
         val shown = shownPhoto()?.uri
         if (GalleryMedia.photos(this).map { it.uris } == photos.map { it.uris }) return
         loadPhotos()
@@ -299,6 +323,12 @@ class RecordingsActivity : Activity() {
             addView(tabs, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
         }
 
+        olderClips = kit.label("", 12f, dim = true).apply {
+            text = android.text.SpannableStringBuilder("Clips from before the app was last installed aren't listed.  ").append(
+                "Show them…", android.text.style.ForegroundColorSpan(Glass.ACCENT), 0)
+            setPadding(dp(4), dp(16), dp(4), dp(8))
+            setOnClickListener { askForOlder() }
+        }
         noClips = kit.label("No recordings yet.", 14f, dim = true).apply {
             setPadding(0, dp(24), 0, 0)
             visibility = View.GONE
@@ -532,6 +562,11 @@ class RecordingsActivity : Activity() {
     private fun showVideos() {
         rowUpdaters.clear()
         noClips.visibility = if (clips.isEmpty()) View.VISIBLE else View.GONE
+        list.removeFooterView(olderClips)
+        if (!seesAll()) {
+            olderClips.setPadding(dp(4), dp(if (clips.isEmpty()) 56 else 16), dp(4), dp(8)) // (under "No recordings yet.")
+            list.addFooterView(olderClips)
+        }
         clipAdapter.notifyDataSetChanged()
         clipDates.set(clips.days { it.addedS }, 1, DateRail.Level.DAY)
     }
@@ -620,7 +655,7 @@ class RecordingsActivity : Activity() {
             val mine = jobClip == clip.uri && busy
             details.text = when {
                 mine && jobCooling -> "Paused: letting the phone cool down… ${(jobProgress * 100).toInt()} %"
-                mine -> "Compressing… ${(jobProgress * 100).toInt()} %"
+                mine -> "Compressing… ${(jobProgress * 100).toInt()} %${jobLeft()}"
                 else -> detailsOf(clip)
             }
             compress.text = if (mine) "Cancel" else "Compress…"
@@ -1048,14 +1083,33 @@ class RecordingsActivity : Activity() {
     }
 
     /**
-     * This phone's measured [kind] ("Bpp" or "Speed") for a combination, else [guess]. (0.5.0's
+     * This phone's measured [kind] ("Bpp" or "Speed") for a combination, or null. (0.5.0's
      * keys without the format learned sizes from grainy clips too and are left behind.)
      */
-    private fun learned(kind: String, codec: Codec, effort: Effort, quality: Quality, guess: Double): Double =
-        getSharedPreferences("authrec", MODE_PRIVATE).getFloat(learnedKey(kind, codec, effort, quality), guess.toFloat()).toDouble()
+    private fun measured(kind: String, codec: Codec, effort: Effort, quality: Quality): Double? =
+        getSharedPreferences("authrec", MODE_PRIVATE).getFloat(learnedKey(kind, codec, effort, quality), 0f).takeIf { it > 0 }?.toDouble()
+
+    /**
+     * Pixels a second: as measured on this phone; before that, the X14's speed times how this phone did against
+     * it with other formats and efforts, or with nothing to go by, times what its processor's cores are
+     * allowed to run at just now against the X14's (a Xiaomi 12, warm: 0.38; it took 102 s where the X14's speed said 28).
+     */
+    private fun speedOf(codec: Codec, effort: Effort, quality: Quality): Double {
+        measured("Speed", codec, effort, quality)?.let { return it }
+        val others = Codec.entries.flatMap { c -> Effort.entries.flatMap { e -> Quality.entries.mapNotNull { q -> measured("Speed", c, e, q)?.let { it / c.pixelsPerSecond[e.ordinal] } } } }
+        return codec.pixelsPerSecond[effort.ordinal] * (if (others.isEmpty()) processor() else others.average())
+    }
+    private fun processor(): Double = runCatching {
+        (0 until Runtime.getRuntime().availableProcessors()).sumOf { File("/sys/devices/system/cpu/cpu$it/cpufreq/scaling_max_freq").readText().trim().toLong() }
+    }.getOrNull()?.let { (it / X14_KHZ).coerceIn(0.15, 1.5) } ?: 1.0
 
     private fun learnedKey(kind: String, codec: Codec, effort: Effort, quality: Quality) =
         "compress${kind}_${codec.name}_${effort.name}_${quality.name}"
+
+    /** Whether this phone has a decoder for an AV1 copy of [c] (the Xiaomi 12's, in software, ends at 2048 px). */
+    private fun av1PlaysHere(c: Clip) = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AV1, c.width, c.height)) != null
+    }.getOrDefault(true)
 
     private fun bppGuess(codec: Codec, effort: Effort, quality: Quality) =
         codec.bitsPerPixel[quality.ordinal] * if (effort == Effort.THOROUGH) codec.thoroughSize else 1.0
@@ -1075,9 +1129,9 @@ class RecordingsActivity : Activity() {
         fun refresh() {
             qualityNote.text = quality.note
             effortNote.text = effort.note
-            formatNote.text = codec.note
-            val bpp = learned("Bpp", codec, effort, quality, bppGuess(codec, effort, quality))
-            val speed = learned("Speed", codec, effort, quality, codec.pixelsPerSecond[effort.ordinal])
+            formatNote.text = if (codec == Codec.AV1 && !av1PlaysHere(c)) "The smallest files, 10-bit. This phone can't play them at this size; newer phones, computers and browsers can." else codec.note
+            val bpp = measured("Bpp", codec, effort, quality) ?: bppGuess(codec, effort, quality)
+            val speed = speedOf(codec, effort, quality)
             // From clean footage's size up to the cap that grainy footage meets.
             val audio = (AUDIO_BITRATE / 8.0 * c.durationMs / 1000).toLong()
             val bytes = (pixels * bpp / 8).toLong() + audio
@@ -1174,6 +1228,19 @@ class RecordingsActivity : Activity() {
         else -> "${secs / 3600} h ${secs % 3600 / 60} min"
     }
 
+    /** What the compression still needs, at the pace it has had; nothing while that's too early to say. */
+    private fun jobLeft(): String {
+        val ms = SystemClock.elapsedRealtime() - jobSince
+        if (jobProgress < 0.04f || ms < 4000) return ""
+        val left = (ms / 1000f * (1 - jobProgress) / jobProgress).toInt()
+        return " · " + when {
+            left < 5 -> "nearly done"
+            left < 90 -> "about ${(left + 4) / 5 * 5} s left"
+            left < 5400 -> "about ${(left + 30) / 60} min left"
+            else -> "about ${duration(left.toLong())} left"
+        }
+    }
+
     /** What a compression from the dialog was, to learn this phone's speed and sizes for the estimates. */
     private class Learn(val codec: Codec, val quality: Quality, val effort: Effort, val pixels: Double)
 
@@ -1183,6 +1250,9 @@ class RecordingsActivity : Activity() {
         val t = SoftwareTranscoder(this, c.uri, c.name, settings) { p ->
             main.post {
                 jobProgress = p.fraction
+                if (p.cooling != jobCooling) {
+                    if (p.cooling) jobStoodSince = SystemClock.elapsedRealtime() else jobSince += SystemClock.elapsedRealtime() - jobStoodSince
+                }
                 jobCooling = p.cooling
                 rowUpdaters[c.uri]?.invoke()
             }
@@ -1191,18 +1261,20 @@ class RecordingsActivity : Activity() {
         jobClip = c.uri
         jobProgress = 0f
         jobCooling = false
+        jobSince = SystemClock.elapsedRealtime()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         rowUpdaters.values.forEach { it() }
         Thread({
             val r = t.run()
             if (r.error == null && learn != null && learn.pixels > 0 && r.seconds > 0) {
                 val prefs = getSharedPreferences("authrec", MODE_PRIVATE)
-                fun update(kind: String, value: Double, guess: Double) = with(learn) {
-                    val old = learned(kind, codec, effort, quality, guess).toFloat()
-                    prefs.edit().putFloat(learnedKey(kind, codec, effort, quality), old + (value.toFloat() - old) * 0.5f).apply()
+                fun update(kind: String, value: Double, first: Double) = with(learn) {
+                    val old = measured(kind, codec, effort, quality) ?: first
+                    prefs.edit().putFloat(learnedKey(kind, codec, effort, quality), (old + (value - old) * 0.5).toFloat()).apply()
                 }
                 with(learn) {
-                    update("Speed", pixels / r.seconds, codec.pixelsPerSecond[effort.ordinal])
+                    // The first time says more than another phone's speed; a size depends on the clip, so that one only leans.
+                    update("Speed", pixels / r.seconds, pixels / r.seconds)
                     // Sizes only from clips that stayed clear of the cap: grain's size is its own.
                     if (r.bytes < c.bytes * quality.maxShare * 0.85) update("Bpp", r.bytes * 8.0 / pixels, bppGuess(codec, effort, quality))
                 }
@@ -1295,6 +1367,8 @@ class RecordingsActivity : Activity() {
         private const val MAX_SIDE = 4096
         /** The copied AAC track, roughly, for size estimates. */
         private const val AUDIO_BITRATE = 200_000L
+        /** What the cores of the phone behind [Codec.pixelsPerSecond] run at together at the most (kHz; 2 × 2.27, 3 × 3.15, 2 × 2.96, 3.3 GHz). */
+        private const val X14_KHZ = 23.2e6
         /**
          * Compress uses the CPU encoders ([SoftwareTranscoder]). The X14's hardware HEVC encoder re-encoding the
          * owner's grainy 2K clips (VMAF against the original, 2026-10-10): 22 % of the size scored

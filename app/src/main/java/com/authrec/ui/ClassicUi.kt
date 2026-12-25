@@ -303,9 +303,9 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         codecButton.text = a.effectiveCodec().label
         bitrateButton.text = "${a.bitrateMbps} Mbps"
         val twoK = a.effectiveSuperpixel()
-        resButton.text = if (a.simple) (if (twoK) "2K" else "4K") else if (twoK) "Superpixel 2K" else "Open gate 4K"
+        resButton.text = if (!a.twoKOffered()) "Full sensor" else if (a.simple) (if (twoK) "2K" else "4K") else if (twoK) "Superpixel 2K" else "Open gate 4K"
         // Where 4K wouldn't record more than 2K (CameraActivity.fourKOffered) there's nothing to switch.
-        resButton.isEnabled = resButton.isEnabled && (a.fourKOffered() || a.superpixel)
+        resButton.isEnabled = resButton.isEnabled && (a.fourKOffered() || a.superpixel) && a.twoKOffered()
         sourceButton.text = "Source: ${a.source.label}"
         // The ISP source's own setting: nothing to choose while the picture is developed from RAW.
         ispLookButton.text = "ISP: ${a.ispLook.label}"

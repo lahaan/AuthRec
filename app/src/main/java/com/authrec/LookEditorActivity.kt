@@ -929,9 +929,7 @@ class LookEditorActivity : Activity() {
 
     /** [turn]: clockwise quarter turns (in degrees) that put the frame upright. */
     private fun setSample(bmp: Bitmap, turn: Int = 0) {
-        // ~1000 px on the long side keeps slider feedback quick on the CPU.
-        val long = maxOf(bmp.width, bmp.height)
-        val scaled = if (long > 1000) Bitmap.createScaledBitmap(bmp, bmp.width * 1000 / long, bmp.height * 1000 / long, true) else bmp
+        val scaled = workingSize(bmp)
         val upright = if (turn % 360 != 0) Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, Matrix().apply { postRotate(turn.toFloat()) }, true) else scaled
         sourceW = upright.width
         sourceH = upright.height
@@ -1296,4 +1294,16 @@ class LookEditorActivity : Activity() {
         private const val GREEN = 0xFF7BE08A.toInt()
         private const val MAGENTA = 0xFFF07BE0.toInt()
     }
+}
+
+/**
+ * [bmp] at about a thousand pixels, which keeps the looks' preview quick on the CPU. Where a whole share of
+ * its size is close to that, exactly that share, so that noise doesn't stand in a grid (see Renderer.captureLogFrame).
+ */
+internal fun workingSize(bmp: Bitmap): Bitmap {
+    val share = maxOf(bmp.width, bmp.height) / 1000f
+    if (share <= 1f) return bmp
+    val whole = share.roundToInt()
+    val by = if (abs(share - whole) < 0.12f) whole.toFloat() else share
+    return Bitmap.createScaledBitmap(bmp, (bmp.width / by).roundToInt(), (bmp.height / by).roundToInt(), true)
 }

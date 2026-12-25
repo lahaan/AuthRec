@@ -11,5 +11,10 @@
             android:screenOrientation="landscape"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- Test hooks without am start, and touches for phones that refuse adb's: see DebugHooks. -->
+        <provider
+            android:name=".debug.DebugHooks"
+            android:authorities="com.authrec.debughooks"
+            android:exported="false" />
     </application>
 </manifest>

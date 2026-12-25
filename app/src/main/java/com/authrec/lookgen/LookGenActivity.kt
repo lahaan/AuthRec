@@ -1,6 +1,7 @@
 package com.authrec.lookgen
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
@@ -62,9 +63,11 @@ import com.authrec.ui.GlassDialog
 import com.authrec.ui.GlassDrawable
 import com.authrec.ui.UiKit
 import com.authrec.ui.dp
+import com.authrec.workingSize
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.ceil
 
 /**
  * Make a look: from words (Gemma 4 E2B on the phone, [Llm]; the model is downloaded once, see
@@ -632,6 +635,12 @@ class LookGenActivity : Activity() {
 
     // ---- The model: getting it ----
 
+    /** Said before the download on phones with less than 8 GB: with the model at work the app takes 2.4 GB (Xiaomi 12, 8 GB: 2.3 stayed free). */
+    private val tightMemory by lazy {
+        val all = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }.totalMem
+        if (all >= 6.5e9) "" else " It takes about 2.5 GB of memory while it works, a lot for this phone's ${ceil(all / 1.074e9).toInt()}: it may be slow, or stop."
+    }
+
     /** What [modelActions] holds now: rebuilt only when that changes ([showModel] runs five times a second). */
     private var actionsFor: String? = null
 
@@ -646,7 +655,7 @@ class LookGenActivity : Activity() {
         val i = store.info
         val s = store.state()
         val about = "Describing a look takes a model on the phone: ${i.name.substringBefore(" (")} by Google " +
-            "(licence ${i.licence}), ${ModelStore.gb(i.size)}. Once it's here it works offline; nothing you type leaves the phone."
+            "(licence ${i.licence}), ${ModelStore.gb(i.size)}. Once it's here it works offline; nothing you type leaves the phone." + tightMemory
         modelBar.visibility = View.GONE
         if (s !is ModelStore.State.Downloading) lastBytes = -1L
         val copying = job == Job.CHECK || job == Job.IMPORT
@@ -1228,8 +1237,7 @@ class LookGenActivity : Activity() {
     }
 
     private fun setSample(bmp: Bitmap, turn: Int) {
-        val long = maxOf(bmp.width, bmp.height)
-        val scaled = if (long > 1000) Bitmap.createScaledBitmap(bmp, bmp.width * 1000 / long, bmp.height * 1000 / long, true) else bmp
+        val scaled = workingSize(bmp)
         val upright = if (turn % 360 != 0) Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, Matrix().apply { postRotate(turn.toFloat()) }, true) else scaled
         sourceW = upright.width
         sourceH = upright.height

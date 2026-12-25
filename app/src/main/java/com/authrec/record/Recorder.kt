@@ -141,7 +141,6 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
     private var framesJoined = 0
     private var leadingDropped = 0
     private var configWithSlices = 0
-    private var syncRequested = false
     /** Encoder pts from which frames count (see [commit]); -1 while pre-rolling. */
     private var commitUs = -1L
     private var prerollFrames = 0
@@ -163,6 +162,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
                 return
             }
             val buf = codec.getOutputBuffer(index)
+            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) framesOut++
             if (outputsSeen++ < 4) {
                 outputCapacity = maxOf(outputCapacity, buf?.capacity() ?: 0)
                 firstOutputs.append(" [${flagNames(info.flags)} ${info.size / 1024} KB]")
@@ -225,7 +225,7 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         // then the plain settings.
         var surface: Surface? = null
         var asked = 0
-        for (rate in listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
+        for (rate in if (debugPace < 0) listOf(0) else listOf(paceFor(info, config, width, height), config.fps, 0).distinct()) {
             val f = if (rate == 0) format else MediaFormat(format).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
@@ -283,6 +283,33 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
     /** The renderer calls this with the sensor timestamp of the first frame it encodes. */
     fun onFirstVideoFrame(timestampNs: Long) {
         firstVideoNs = timestampNs
+        countFromNow()
+    }
+
+    /** A frame has gone to the encoder (GL thread). */
+    fun frameGiven() { framesIn++ }
+
+    /** Frames the encoder was given and has put out, and how many and when as [crawls] began to count. */
+    @Volatile private var framesIn = 0
+    @Volatile private var framesOut = 0
+    @Volatile private var countedOut = 0
+    @Volatile private var countedMs = 0L
+
+    /** [crawls] looks at what comes out from now on. */
+    fun countFromNow() {
+        countedOut = framesOut
+        countedMs = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * The encoder puts out less than a third of the frame rate, with a queue in front of it (so it isn't
+     * the camera or the GPU that is slow): at 4096×3072 the Xiaomi 12's runs at full speed while the
+     * phone is cool, and hot (from about 40 °C of battery) takes three or four frames a second or none at all (2026-12-25).
+     */
+    fun crawls(): Boolean {
+        val s = (SystemClock.elapsedRealtime() - countedMs) / 1000.0
+        if (debugCrawl > 0 && startUs >= 0 && framesIn > debugCrawl * config.fps) return true
+        return gotFrames && s > 0.4 && framesIn - framesOut >= QUEUE && framesOut - countedOut < s * config.fps / 3
     }
 
     /**
@@ -314,12 +341,30 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
      */
     fun commit(timestampNs: Long) = handler.post {
         commitUs = ((timestampNs - firstVideoNs) / 1000).coerceAtLeast(0)
-        syncRequested = true
+        requestKeyFrame()
+        handler.postDelayed(askAgain, SYNC_RETRY_FRAMES * 1000L / config.fps)
+    }
+
+    private fun requestKeyFrame() {
         runCatching { videoCodec.setParameters(android.os.Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
     }
 
-    /** Call once the last frame has been drawn into [inputSurface]. */
-    fun stop(onFinished: (Result) -> Unit) = handler.post {
+    /**
+     * No key frame a few frames after [commit]: asked for with every frame until one is out. A request
+     * counts for the frame the encoder takes next, and one with a queue in front of it (the Xiaomi 12's at a clip's
+     * start) spent it on a frame from before the clip: asked every fourth frame after that, its clips
+     * began 8–16 frames late (2026-12-25). The X14's encoder sometimes lets a request pass, too.
+     */
+    private val askAgain = object : Runnable {
+        override fun run() {
+            if (finished || failure != null || startUs >= 0) return
+            requestKeyFrame()
+            handler.postDelayed(this, 1000L / config.fps)
+        }
+    }
+
+    /** Call once the last frame has been drawn into [inputSurface]. [discard]: it was all pre-roll, and an encoder that fell behind needn't get through what waits in it (3 s on the Xiaomi 12). */
+    fun stop(discard: Boolean = false, onFinished: (Result) -> Unit) = handler.post {
         result?.let { // already ended
             onFinished(it)
             thread.quitSafely()
@@ -331,6 +376,10 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
             return@post
         }
         audio?.stop()
+        if (discard) {
+            finish("cancelled")
+            return@post
+        }
         runCatching { videoCodec.signalEndOfInputStream() }.onFailure { finish("signalEndOfInputStream: ${it.message}") }
         // Safety net in case an encoder never reports end of stream.
         handler.postDelayed({ finish("encoder didn't finish in time") }, 4000)
@@ -393,12 +442,6 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
             // An encoder that never flags key frames shouldn't cost the whole recording.
             if (!key && leadingDropped < 3 * config.fps) {
                 leadingDropped++
-                // Ask for a key frame, and again every few frames: the X14's encoder sometimes let
-                // a request pass, and the clip then waited for the next scheduled one (a second).
-                if (!syncRequested || leadingDropped % SYNC_RETRY_FRAMES == 0) {
-                    syncRequested = true
-                    runCatching { videoCodec.setParameters(android.os.Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
-                }
                 return
             }
             startUs = ptsUs
@@ -686,13 +729,17 @@ class Recorder(context: Context, val config: RecordConfig, val width: Int, val h
         }
 
         private const val TAG = "AuthRec"
-        /** While waiting for the first key frame, the sync request is repeated this often. */
-        private const val SYNC_RETRY_FRAMES = 4
+        /** So many frames inside the encoder are a queue ([crawls]); 1–4 is what one that keeps up has. */
+        private const val QUEUE = 6
+        /** So many frames after the clip's start its key frame should be out ([askAgain]). */
+        private const val SYNC_RETRY_FRAMES = 3
+        /** Debug (adb enccrawl=seconds): once, as if the encoder fell behind that far into a clip. */
+        @Volatile var debugCrawl = 0
         /** Debug (adb recdebug=split): deliver every encoded frame to the muxer path in two pieces. */
         @Volatile var debugSplitFrames = false
         /** Debug (adb recdebug=dropkey): lose the first key frame, as a broken encoder start would. */
         @Volatile var debugDropFirstKey = false
-        /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s. */
+        /** Debug (adb encpace=fps): the pace asked of the encoder; 30 = the frame rate's, as before 2026-12-22; 0 = [paceFor]'s; -1 = none, nor realtime. */
         @Volatile var debugPace = 0
 
         /** Debug (adb encopts="key=value,…"): more settings for the encoder's format, and its own ones listed in logcat. */

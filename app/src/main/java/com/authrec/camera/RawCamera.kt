@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -16,6 +17,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
@@ -693,7 +695,7 @@ class RawCamera(
      * sensor's calibration matrices) and isp.jpg (the phone's own processing of that frame).
      * The preview pauses for a few seconds, then the normal session comes back.
      */
-    fun referenceCapture(dir: File, onDone: (String) -> Unit) = handler.post {
+    fun referenceCapture(dir: File, asYuv: Boolean = false, onDone: (String) -> Unit): Boolean = handler.post {
         val d = device ?: return@post onDone("camera not open")
         // No frames reach the preview meanwhile: the activity's watchdog must not take that for a
         // stalled lens (it reopened the camera under the capture, which then crashed).
@@ -701,11 +703,12 @@ class RawCamera(
         dir.mkdirs()
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         val aspect = info.size.width.toFloat() / info.size.height
-        val jpegSize = map.getOutputSizes(ImageFormat.JPEG)
-            .filter { abs(it.width.toFloat() / it.height - aspect) < 0.01f }
+        // (The Xiaomi 12's camera service loses a JPEG asked for along with RAW: then a smaller YUV picture, as compressed here.)
+        val jpegSize = map.getOutputSizes(if (asYuv) ImageFormat.YUV_420_888 else ImageFormat.JPEG)
+            .filter { abs(it.width.toFloat() / it.height - aspect) < 0.03f && (!asYuv || it.width <= 1600) }
             .maxBy { it.width * it.height }
         val raw = ImageReader.newInstance(info.size.width, info.size.height, ImageFormat.RAW_SENSOR, 3)
-        val jpeg = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+        val jpeg = ImageReader.newInstance(jpegSize.width, jpegSize.height, if (asYuv) ImageFormat.YUV_420_888 else ImageFormat.JPEG, 2)
         var capturing = false
         var pending = 2
         fun done(msg: String) {
@@ -741,13 +744,20 @@ class RawCamera(
         }, handler)
         jpeg.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
-            val buf = img.planes[0].buffer
-            File(dir, "isp.jpg").outputStream().use { out -> ByteArray(buf.remaining()).also { buf.get(it); out.write(it) } }
+            File(dir, "isp.jpg").outputStream().use { out ->
+                if (asYuv) {
+                    YuvImage(nv21(img), ImageFormat.NV21, img.width, img.height, null).compressToJpeg(Rect(0, 0, img.width, img.height), 98, out)
+                } else {
+                    val buf = img.planes[0].buffer
+                    ByteArray(buf.remaining()).also { buf.get(it); out.write(it) }
+                }
+            }
             img.close()
             if (--pending == 0) done("reference saved to $dir")
         }, handler)
 
         File(dir, "raw.bin").delete()
+        File(dir, "isp.jpg").delete()
         session?.close()
         session = null
         d.createCaptureSession(SessionConfiguration(
@@ -772,6 +782,13 @@ class RawCamera(
                                 override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                                     File(dir, "meta.json").writeText(referenceMeta(result, jpegSize).toString(2))
                                 }
+
+                                override fun onCaptureBufferLost(cs: CameraCaptureSession, request: CaptureRequest, target: Surface, frame: Long) {
+                                    if (asYuv || target !== jpeg.surface) return done("the camera lost a picture")
+                                    raw.close()
+                                    jpeg.close()
+                                    referenceCapture(dir, asYuv = true, onDone)
+                                }
                             }, handler)
                         }
                     }, 3000)
@@ -790,6 +807,21 @@ class RawCamera(
                 override fun onConfigureFailed(s: CameraCaptureSession) = done("RAW+JPEG session rejected")
             },
         ))
+    }
+
+    /** A camera's YUV picture as [YuvImage] takes it: the brightness, then V and U in turns. */
+    private fun nv21(img: Image): ByteArray {
+        val w = img.width
+        val h = img.height
+        val out = ByteArray(w * h * 3 / 2)
+        val (y, u, v) = img.planes
+        for (row in 0 until h) for (x in 0 until w) out[row * w + x] = y.buffer.get(row * y.rowStride + x * y.pixelStride)
+        for (row in 0 until h / 2) for (x in 0 until w / 2) {
+            val at = w * h + row * w + x * 2
+            out[at] = v.buffer.get(row * v.rowStride + x * v.pixelStride)
+            out[at + 1] = u.buffer.get(row * u.rowStride + x * u.pixelStride)
+        }
+        return out
     }
 
     private fun referenceMeta(result: CaptureResult, jpegSize: Size): JSONObject {
@@ -877,6 +909,7 @@ class RawCamera(
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (++resultsSeen == 1) {
                 EventLog.log("$name: first frame ${sinceOpenMs()} ms after opening" +
+                    (result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { ", read out in %.1f ms".format(it / 1e6) } ?: "") +
                     (result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { ", active lens $it" } ?: "") +
                     (if (hasOis) ", OIS " + if (result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) == CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_ON) "on" else "off" else ""))
             }
@@ -949,17 +982,18 @@ class RawCamera(
     private fun toMeta(result: CaptureResult, origin: String = "", combinedTimestamp: Long = 0L): FrameMeta {
         // Not every lens reports the ISP's colour decisions (Xiaomi's hidden/front lenses may not),
         // so fall back step by step: ISP gains → scene neutral → daylight; ISP matrix → sensor calibration.
-        val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map { it.toDouble() }?.toDoubleArray()
+        // (A camera that measured nothing may say "not a number": the Xiaomi 12's with the RAW stream alone.)
+        val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map { it.toDouble() }?.toDoubleArray()?.takeIf { n -> n.all { it.isFinite() && it > 0.0 } }
         val ispGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
             ?.let { floatArrayOf(it.red, it.greenEven, it.greenOdd, it.blue) }
-            ?.takeIf { g -> g.any { it != 1f } } // all-ones means "not actually provided"
+            ?.takeIf { g -> g.any { it != 1f } && g.all { it.isFinite() && it > 0f } } // all-ones means "not actually provided"
         val sceneNeutral = neutral ?: calibration?.daylightNeutral()
         val gains = ispGains ?: sceneNeutral?.let { n ->
             floatArrayOf((n[1] / n[0]).toFloat(), 1f, 1f, (n[1] / n[2]).toFloat())
         } ?: floatArrayOf(1f, 1f, 1f, 1f)
         val ispCcm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
             ?.let { t -> DoubleArray(9) { i -> t.getElement(i % 3, i / 3).toDouble() } }
-            ?.takeIf { m -> m.indices.any { abs(m[it] - IDENTITY[it]) > 1e-3 } }
+            ?.takeIf { m -> m.indices.any { abs(m[it] - IDENTITY[it]) > 1e-3 } && m.all { it.isFinite() } }
         val ccm = ispCcm
             ?: sceneNeutral?.let { n -> runCatching { calibration?.camToRec709(n) }.getOrNull() }
             ?: IDENTITY
@@ -970,7 +1004,7 @@ class RawCamera(
         val noise = result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() }?.let { pairs ->
             val greens = if (pairs.size >= 3) listOf(pairs[1], pairs[2]) else pairs.toList()
             floatArrayOf(greens.map { it.first }.average().toFloat(), greens.map { it.second }.average().toFloat())
-        }?.takeIf { n -> n.all { it.isFinite() && it >= 0f } }
+        }?.takeIf { n -> n.all { it.isFinite() && it >= 0f } && n[0] > 0f } // (all zeros, from the Xiaomi 12's macro: none, or every speck is a movement)
         val shadingMap = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
         val shading = shadingMap?.let { m ->
             FloatArray(m.gainFactorCount).also { m.copyGainFactors(it, 0) }

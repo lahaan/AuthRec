@@ -120,6 +120,12 @@ class PlayerActivity : Activity() {
             setOnPreparedListener(::prepared)
             setOnInfoListener { _, what, _ ->
                 if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) shown()
+                // No decoder here for the picture (an AV1 copy of a 4K clip, on a phone older than that): Android plays the
+                // sound over black and only mentions it.
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_NOT_PLAYING) {
+                    video.pause()
+                    cantPlay("no decoder for the picture", "This phone can't show the picture of this one. Newer phones and computers can.")
+                }
                 false
             }
             setOnCompletionListener {
@@ -128,15 +134,12 @@ class PlayerActivity : Activity() {
                 showControls(true)
             }
             setOnErrorListener { _, what, extra ->
-                EventLog.log("Player: can't play ${clips[current]} ($what/$extra)")
-                failed = true
                 player = null
-                note.visibility = View.VISIBLE
-                showControls(true)
+                cantPlay("$what/$extra", "Can't play this one here: try \"Open with…\"")
                 true
             }
         }
-        note = kit.label("Can't play this one here: try \"Open with…\"", 14f).apply { visibility = View.GONE }
+        note = kit.label("", 14f).apply { visibility = View.GONE }
         videoPage = FrameLayout(this).apply {
             // The VideoView keeps the clip's shape inside whatever room there is.
             addView(video, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
@@ -237,6 +240,14 @@ class PlayerActivity : Activity() {
         showing = true
         place(at)
         for (i in intArrayOf(current + 1, current - 1, current + 2, current - 2)) still(i)
+    }
+
+    private fun cantPlay(why: String, said: String) {
+        EventLog.log("Player: can't play ${clips[current]} ($why)")
+        failed = true
+        note.text = said
+        note.visibility = View.VISIBLE
+        showControls(true)
     }
 
     private fun playOrPause() {
