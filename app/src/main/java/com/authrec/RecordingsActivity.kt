@@ -1065,8 +1065,8 @@ class RecordingsActivity : Activity() {
      * - SVT-AV1 preset 8: 24 → 91 at 25 %, 29 → 87 at 13 %, 34 → 82 at 7 %, 39 → 77 at 3.6 %, in
      *   half x265's time; preset 6: a quarter smaller again for the same score, in x265 Quick's time.
      * [bitsPerPixel] (per pixel and frame, by quality, Quick) and [pixelsPerSecond] (Quick,
-     * Thorough, at Balanced on the X14) start the estimates until this phone has compressed
-     * something; [thoroughSize]: Thorough's size against Quick's at the same quality target.
+     * Thorough, at Balanced on the X14; H.264's timed again on 2026-12-25: 62 with grainy 4K, 116–139 with easy 2K) start the
+     * estimates until this phone has compressed something; [thoroughSize]: Thorough's size against Quick's at the same quality target.
      */
     private enum class Codec(val label: String, val format: SoftwareTranscoder.Format, val note: String,
                              val crfs: List<Float>, val presets: List<String>, val bitsPerPixel: List<Double>,
@@ -1076,7 +1076,7 @@ class RecordingsActivity : Activity() {
             listOf(20f, 23f, 27f), listOf("veryfast", "medium"), listOf(0.24, 0.12, 0.05), listOf(31e6, 15e6), 1.0, ""),
         AVC("H.264", SoftwareTranscoder.Format.AVC,
             "Plays everywhere, old computers and TVs too. Bigger files, 8-bit: keep the original for grading.",
-            listOf(19f, 22f, 25f), listOf("veryfast", "medium"), listOf(0.42, 0.18, 0.09), listOf(41e6, 20e6), 1.0, "-h264"),
+            listOf(19f, 22f, 25f), listOf("veryfast", "medium"), listOf(0.42, 0.18, 0.09), listOf(80e6, 35e6), 1.0, "-h264"),
         AV1("AV1", SoftwareTranscoder.Format.AV1,
             "The smallest files, 10-bit. Only newer phones, computers and browsers play it.",
             listOf(25f, 31f, 39f), listOf("8", "6"), listOf(0.21, 0.10, 0.035), listOf(63e6, 38e6), 0.75, "-av1"),
@@ -1137,12 +1137,10 @@ class RecordingsActivity : Activity() {
             val bytes = (pixels * bpp / 8).toLong() + audio
             val most = (c.bytes * quality.maxShare).toLong()
             val secs = (pixels / speed).toLong().coerceAtLeast(1)
-            estimate.text = if (bytes >= c.bytes * 0.8) {
-                "This clip is already about this small (≈ ${mb(bytes)}): a copy wouldn't save much."
-            } else {
-                val size = if (bytes < most * 0.8) "≈ ${mb(bytes)}, up to ${mb(most)} if grainy or dark" else "≈ ${mb(most)}"
-                "$size (the original: ${mb(c.bytes)})\nabout ${duration(secs)} · the original stays"
-            }
+            val size = if (bytes < most * 0.8) "≈ ${mb(bytes)}, up to ${mb(most)} if grainy or dark" else "≈ ${mb(most)}"
+            // (Such a clip was said to save hardly anything until 2026-12-25; the cap makes it as small as any other, at a cost.)
+            val tight = if (bytes >= c.bytes * 0.8) "\nThis clip is tightly compressed already: the copy will look worse." else ""
+            estimate.text = "$size (the original: ${mb(c.bytes)})\nabout ${duration(secs)} · the original stays$tight"
         }
         var markQuality: (Int) -> Unit = {}
         var markEffort: (Int) -> Unit = {}
