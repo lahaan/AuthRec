@@ -67,8 +67,10 @@ class DebugHooks : ContentProvider() {
             }
         }
         val filter = IntentFilter(ACTION)
-        if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        else app.registerReceiver(receiver, filter)
+        // From adb only: its shell holds this permission, apps from a store can't (any of them could have pressed Record here).
+        val from = android.Manifest.permission.DUMP
+        if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, from, null, Context.RECEIVER_EXPORTED)
+        else app.registerReceiver(receiver, filter, from, null)
         return true
     }
 
