@@ -7,10 +7,12 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- The gallery: clips an earlier install made (this install's own clips and photos need nothing). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <!-- Only for fetching the look model on request (lookgen.ModelStore, through the system's
-         DownloadManager, which needs it): the owner's choice of one tap over browser + import
-         (2026-12-19). Nothing else in the app goes online. -->
+    <!-- For two things, each only on the user's tap: fetching the look model (lookgen.ModelStore:
+         the owner's choice of one tap over browser + import, 2026-12-19) and "Check for updates"
+         (Updates: AuthRec's releases on GitHub). Nothing else in the app goes online. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- "Check for updates" hands the new version to Android's installer, which asks the user. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -87,6 +89,10 @@
             android:taskAffinity="com.authrec.bench"
             android:label="AuthRec Bench"
             android:screenOrientation="portrait" />
+        <!-- What Android's installer answers to an update (see Updates). -->
+        <receiver
+            android:name=".Updates$Status"
+            android:exported="false" />
         <!-- Make a look (lookgen/): from words or a picture. Opened from Looks (and adb: the camera's
              cmd=makelook); handles turns itself, as the look editor does. -->
         <activity

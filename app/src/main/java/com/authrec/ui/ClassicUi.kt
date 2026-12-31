@@ -367,6 +367,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
         val menu = android.widget.PopupMenu(a, settingsButton)
         menu.menu.add(0, 0, 0, "Switch to the Glass layout")
         menu.menu.add(0, 4, 1, "Gallery…")
+        menu.menu.add(0, 12, 4, "Check for updates…")
         menu.menu.add(0, 5, 5, "About & licences")
         if (!a.scanning) menu.menu.add(0, 1, 1, "Rescan lenses")
         menu.menu.add(0, 2, 2, "Send diagnostics…")
@@ -392,6 +393,7 @@ internal class ClassicUi(private val a: CameraActivity) : CameraUi {
                 9 -> a.setZoomLens(!a.zoomLens)
                 10 -> a.setViewFill(!a.viewFill)
                 11 -> a.cycleInfoLevel()
+                12 -> com.authrec.Updates.check(a)
             }
             true
         }

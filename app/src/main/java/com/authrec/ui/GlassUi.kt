@@ -1513,6 +1513,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         divider(false)
         action(false, "Rescan lenses") { toggle(settingsSheet); a.rescanLenses() }
         action(false, "Send diagnostics") { a.sendDiagnostics() }
+        action(false, "Check for updates") { com.authrec.Updates.check(a, heldTurn) }
         action(false, "About & licences") { com.authrec.About.show(a, kit, heldTurn) }
         into.addView(kit.label("AuthRec ${a.packageManager.getPackageInfo(a.packageName, 0).versionName}", 11f, dim = true).apply {
             setPadding(inset, a.dp(6), inset, a.dp(2))
@@ -1704,6 +1705,7 @@ internal class GlassUi(private val a: CameraActivity) : CameraUi {
         buttons(false, "Lenses…" to { a.showLensMenu(settingsChip) }, "Rescan lenses" to { toggle(settingsSheet); a.rescanLenses() })
         // On its own row: as a third button it wrapped onto two lines in the upright sheet (QA, 2026-11-13).
         buttons(false, "Send diagnostics…" to { a.sendDiagnostics() })
+        buttons(false, "Check for updates…" to { com.authrec.Updates.check(a, heldTurn) })
         content.addView(kit.label("AuthRec ${a.packageManager.getPackageInfo(a.packageName, 0).versionName}", 11f, dim = true).apply {
             setPadding(0, a.dp(12), 0, a.dp(10))
         })

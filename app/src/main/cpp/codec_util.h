@@ -7,6 +7,9 @@
 
 namespace authrec {
 
+/** Frames larger than this (2K is 3.1 million pixels, 4K 12.6) are encoded with fewer of them in memory at once. */
+constexpr int64_t LEAN_ABOVE_PIXELS = 5'000'000;
+
 /** One plane of [w]×[h] samples to 10-bit (0..1023) in 16-bit words. */
 inline void planeTo10(const uint8_t* src, int rowStride, int pixelStride, int bytesPerSample, int shift,
                       int w, int h, uint16_t* dst, int dstStride) {

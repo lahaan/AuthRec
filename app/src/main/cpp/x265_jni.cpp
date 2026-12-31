@@ -79,6 +79,15 @@ Java_com_authrec_record_X265Encoder_nativeOpen(JNIEnv* env, jclass, jint width, 
     p->keyframeMax = keyint;
     p->bOpenGOP = 0;          // every key frame an IDR: MP4 sync samples players can seek to
     if (bframes >= 0) p->bframes = bframes;  // else the preset's
+    // Above 2K: fewer frames held at once. With the presets' look-ahead (15-20) and three frames
+    // encoded side by side, a 4K job grew to 4.2 GB; a phone with 3 GB to spare froze until Android killed
+    // the app (X14, 2026-12-31). These: 2.8 GB at the slowest preset, the same file size within 2 %, a fifth slower.
+    // SoftwareTranscoder.memoryNeeded goes by what was measured with them.
+    if ((int64_t) width * height > authrec::LEAN_ABOVE_PIXELS) {
+        if (p->lookaheadDepth > 5) p->lookaheadDepth = 5;
+        if (p->bframes >= p->lookaheadDepth) p->bframes = p->lookaheadDepth - 1;
+        p->frameNumThreads = 1;
+    }
     p->bRepeatHeaders = 0;    // VPS/SPS/PPS go in the track header (csd-0) instead
     p->bAnnexB = 1;
     p->vui.bEnableVideoSignalTypePresentFlag = 1;
@@ -134,8 +143,8 @@ Java_com_authrec_record_X265Encoder_nativeHeaders(JNIEnv* env, jclass, jlong han
 
 /**
  * Encodes one frame (or, with y == null, drains the frames x265 still holds). Returns the size of
- * the access unit written to [out] (0 = none yet; after a drain call, 0 = all out), or -1 if it
- * didn't fit. meta: [pts, dts, key frame 1/0].
+ * the access unit written to [out] (0 = none yet; after a drain call, 0 = all out), -1 if it
+ * didn't fit, -2 if x265 failed. meta: [pts, dts, key frame 1/0].
  */
 extern "C" JNIEXPORT jint JNICALL
 Java_com_authrec_record_X265Encoder_nativeEncode(JNIEnv* env, jclass, jlong handle,
@@ -161,7 +170,8 @@ Java_com_authrec_record_X265Encoder_nativeEncode(JNIEnv* env, jclass, jlong hand
     x265_nal* nals = nullptr;
     uint32_t count = 0;
     int r = x265_encoder_encode(s->encoder, &nals, &count, in, s->out);
-    if (r <= 0 || count == 0) return 0;
+    if (r < 0) return -2;
+    if (r == 0 || count == 0) return 0;
     jint size = copyNals(nals, count, static_cast<uint8_t*>(env->GetDirectBufferAddress(out)), env->GetDirectBufferCapacity(out));
     jlong m[3] = {s->out->pts, s->out->dts, IS_X265_TYPE_I(s->out->sliceType) ? 1 : 0};
     env->SetLongArrayRegion(meta, 0, 3, m);

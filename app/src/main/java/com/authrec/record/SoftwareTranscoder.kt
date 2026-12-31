@@ -1,5 +1,6 @@
 package com.authrec.record
 
+import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -29,6 +30,11 @@ import java.nio.ByteBuffer
  * reaches at ~10–16 % on grainy footage (VMAF against the original, owner's clips 2026-10-10).
  * The price is time and heat: the encoders keep every CPU core busy, so the job pauses itself while the
  * battery is at [HOT_C] or more and carries on at [COOL_C] (PowerKeeper kills apps at ~48 °C).
+ *
+ * And memory: the encoders look ahead over many frames, each some 75-115 MB at 4K, which froze the
+ * phone until Android killed the app (X14, 2026-12-31: 4.2 GB). So they hold fewer above 2K (the
+ * cpp files), a job that can't fit isn't started ([memoryNeeded]) and one that runs the phone out of
+ * memory after all stops with a message.
  */
 class SoftwareTranscoder(
     private val context: Context,
@@ -51,7 +57,8 @@ class SoftwareTranscoder(
     data class Settings(val preset: String, val crf: Float, val tag: String, val bframes: Int = -1,
                         val format: Format = Format.HEVC, val maxShare: Float = 0f)
 
-    data class Progress(val fraction: Float, val cooling: Boolean)
+    /** [celsius]: the battery's temperature while it waits for the phone to cool down. */
+    data class Progress(val fraction: Float, val cooling: Boolean, val celsius: Float = 0f)
 
     class Result(val uri: Uri?, val bytes: Long, val seconds: Float, val error: String?)
 
@@ -71,6 +78,8 @@ class SoftwareTranscoder(
         var bytes = 0L
         var frames = 0
         var error: String? = null
+        val prefs = context.getSharedPreferences("authrec", Context.MODE_PRIVATE)
+        running = true
         try {
             video = MediaExtractor().apply { setDataSource(context, source, null) }
             val vTrack = (0 until video.trackCount).first { video.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video/") }
@@ -112,6 +121,8 @@ class SoftwareTranscoder(
                 put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AuthRec")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }) ?: error("MediaStore refused to create $name")
+            // Stays only if Android ends the app before the job is done ([takeInterrupted]).
+            prefs.edit().putString(PREF_PENDING, outUri.toString()).putString(PREF_PENDING_NAME, sourceName).commit()
             pfd = resolver.openFileDescriptor(outUri, "rw") ?: error("can't open $outUri")
             muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             // A clip filmed with the phone upright carries a rotation; the copy must too.
@@ -153,16 +164,24 @@ class SoftwareTranscoder(
                 if (audio.sampleTime < 0) audioDone = true
             }
 
+            // By what's written, mostly: the encoder takes in many frames before the first comes out, and
+            // still has as many to do after the last went in (counted by input, a short clip "hung" at 99 %).
+            var readUs = 0L
+            fun report() = onProgress(Progress(((0.1f * readUs + 0.9f * writtenUs) / durationUs).coerceIn(0f, 1f), false))
+
             var inputDone = false
             var decodeDone = false
             var lastHeatCheck = 0L
+            var fed = 0
+            var lastDecoded = SystemClock.elapsedRealtime()
             while (!decodeDone) {
                 if (cancelled) throw CancelledException()
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastHeatCheck > 2000) {
                     lastHeatCheck = now
-                    coolDownIfHot(writtenUs.toFloat() / durationUs)
+                    if (coolDownIfHot((0.1f * readUs + 0.9f * writtenUs) / durationUs)) lastDecoded = SystemClock.elapsedRealtime()
                 }
+                checkMemory(now)
                 if (!inputDone) {
                     val i = decoder.dequeueInputBuffer(5_000)
                     if (i >= 0) {
@@ -181,20 +200,30 @@ class SoftwareTranscoder(
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         decodeDone = true
                     } else {
-                        decoder.getOutputImage(o)?.use { image -> writeVideo(encoder.encode(image, info.presentationTimeUs, out)) }
-                        onProgress(Progress((info.presentationTimeUs.toFloat() / durationUs).coerceIn(0f, 1f), false))
+                        val image = decoder.getOutputImage(o) ?: error("the phone's decoder gave no picture")
+                        image.use { writeVideo(encoder.encode(it, info.presentationTimeUs, out)) }
+                        fed++
+                        readUs = maxOf(readUs, info.presentationTimeUs)
+                        report()
                     }
                     decoder.releaseOutputBuffer(o, false)
                     if (audioTrack >= 0) copyAudio(writtenUs)
+                    lastDecoded = SystemClock.elapsedRealtime() // (after the encoder's share of the time)
+                } else if (now - lastDecoded > DECODER_STALL_MS) {
+                    error("the phone's decoder stopped after $fed frames")
                 }
             }
             // The frames the encoder still holds for its look-ahead.
             while (true) {
                 if (cancelled) throw CancelledException()
+                checkMemory(SystemClock.elapsedRealtime())
                 val size = encoder.drain(out)
                 if (size == 0) break
                 writeVideo(size)
+                report()
             }
+            // Never "saved" with frames missing: the copy might replace the original.
+            check(frames == fed && fed > 0) { "only $frames of $fed frames came out" }
             if (audioTrack >= 0) copyAudio(Long.MAX_VALUE)
             onProgress(Progress(1f, false))
         } catch (e: CancelledException) {
@@ -216,24 +245,47 @@ class SoftwareTranscoder(
                 if (error == null) resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
                 else runCatching { resolver.delete(uri, null, null) }
             }
+            prefs.edit().remove(PREF_PENDING).remove(PREF_PENDING_NAME).apply()
+            running = false
         }
         val seconds = (SystemClock.elapsedRealtime() - started) / 1000f
         EventLog.log("Compress $sourceName → ${settings.format.label} ${settings.preset} crf ${settings.crf}" +
             (if (settings.maxShare > 0f) " max ${(settings.maxShare * 100).toInt()} %" else "") + ": " +
-            (error ?: "${bytes / 1_000_000} MB, $frames frames in ${"%.1f".format(seconds)} s"))
+            (error ?: "${bytes / 1_000_000} MB, $frames frames in ${"%.1f".format(seconds)} s") +
+            (if (leastFree < Long.MAX_VALUE) ", at least ${leastFree / 1_000_000} MB of memory left" else ""))
         return Result(if (error == null) outUri else null, bytes, seconds, error)
     }
 
-    /** Waits while the battery is hot (the encoder can't be slowed, only paused); cancelling still works. */
-    private fun coolDownIfHot(fraction: Float) {
-        if (batteryC() < HOT_C) return
+    /**
+     * Stops the job when the phone has had next to no memory left for [LOW_MEMORY_MS]: from there it only gets
+     * slower until Android kills the app, and other apps before it. (Checked between frames.)
+     */
+    private fun checkMemory(now: Long) {
+        if (now - lastMemoryCheck < 1000) return
+        lastMemoryCheck = now
+        val free = freeMemory(context)
+        leastFree = minOf(leastFree, free)
+        if (free > LOW_MEMORY_BYTES) lowSince = 0L
+        else if (lowSince == 0L) lowSince = now
+        else if (now - lowSince > LOW_MEMORY_MS) error("stopped, the phone ran out of memory. Close other apps, or try H.264 (it needs the least)")
+    }
+    private var lastMemoryCheck = 0L
+    private var lowSince = 0L
+    private var leastFree = Long.MAX_VALUE
+
+    /** Waits while the battery is hot (the encoder can't be slowed, only paused); cancelling still works. True if it had to. */
+    private fun coolDownIfHot(fraction: Float): Boolean {
+        if (batteryC() < HOT_C) return false
         EventLog.log("Compress paused: battery ${"%.1f".format(batteryC())} °C")
-        onProgress(Progress(fraction, true))
         while (batteryC() > COOL_C) {
-            if (cancelled) throw CancelledException()
-            Thread.sleep(2000)
+            onProgress(Progress(fraction, true, batteryC()))
+            for (i in 0 until 8) {
+                if (cancelled) throw CancelledException()
+                Thread.sleep(250)
+            }
         }
         onProgress(Progress(fraction, false))
+        return true
     }
 
     /** The source's bitrate: its file size over its length (the audio is a rounding error). */
@@ -249,8 +301,54 @@ class SoftwareTranscoder(
 
     companion object {
         private const val TAG = "AuthRec"
-        /** Battery °C at which compressing pauses, and at which it carries on. */
-        const val HOT_C = 44f
-        const val COOL_C = 40f
+        /**
+         * Battery °C at which compressing pauses, and at which it carries on. (44 and 40 until 2026-12-31: a phone
+         * on its charger takes a quarter of an hour from one to the other, or never gets there.)
+         */
+        const val HOT_C = 45f
+        const val COOL_C = 42.5f
+
+        /** Under this much free for this long, the job stops ([checkMemory]); at 0.6-0.8 GB the X14 began to stand still. */
+        private const val LOW_MEMORY_BYTES = 450_000_000L
+        private const val LOW_MEMORY_MS = 4000L
+        /** The decoder has given nothing for this long though it was asked: it won't any more. */
+        private const val DECODER_STALL_MS = 20_000L
+
+        private const val PREF_PENDING = "compressPending"
+        private const val PREF_PENDING_NAME = "compressPendingName"
+        /** A job is at work in this process, also one whose screen is gone and that's just stopping. */
+        @Volatile private var running = false
+
+        /** What Android could give an app now without killing anything the user sees. */
+        fun freeMemory(context: Context): Long = ActivityManager.MemoryInfo()
+            .also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }.availMem
+
+        /**
+         * About how much memory a job takes, by bytes per pixel as measured on the X14 (2026-12-31) with each
+         * encoder's settings for the frame's size (the limit is LEAN_ABOVE_PIXELS in cpp/codec_util.h).
+         */
+        fun memoryNeeded(format: Format, width: Int, height: Int): Long {
+            val pixels = width.toLong() * height
+            val lean = pixels > 5_000_000
+            return 200_000_000L + pixels * when (format) {
+                Format.HEVC -> if (lean) 205 else 330
+                Format.AVC -> if (lean) 130 else 255
+                Format.AV1 -> if (lean) 170 else 760
+            }
+        }
+
+        /**
+         * The clip whose compression Android ended together with the app, or null; asked for once. Its unfinished
+         * copy, which nothing lists, is deleted.
+         */
+        fun takeInterrupted(context: Context): String? {
+            if (running) return null
+            val prefs = context.getSharedPreferences("authrec", Context.MODE_PRIVATE)
+            val uri = prefs.getString(PREF_PENDING, null) ?: return null
+            val name = prefs.getString(PREF_PENDING_NAME, null)
+            prefs.edit().remove(PREF_PENDING).remove(PREF_PENDING_NAME).apply()
+            runCatching { context.contentResolver.delete(Uri.parse(uri), MediaStore.Video.Media.IS_PENDING + "=1", null) } // (never a finished one)
+            return name
+        }
     }
 }

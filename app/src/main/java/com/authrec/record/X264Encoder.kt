@@ -40,13 +40,15 @@ internal class X264Encoder(
             p[1].buffer, p[1].rowStride, p[1].pixelStride,
             p[2].buffer, p[2].rowStride, p[2].pixelStride,
             if (sixteen) 2 else 1, if (sixteen) 6 else 0, ptsUs, out, meta)
-        check(size >= 0) { "x264 output didn't fit (${out.capacity()} bytes)" }
+        check(size != -1) { "x264 output didn't fit (${out.capacity()} bytes)" }
+        check(size >= 0) { "x264 encode error" }
         return size
     }
 
     override fun drain(out: ByteBuffer): Int {
         val size = nativeEncode(handle, null, 0, 0, null, 0, 0, null, 0, 0, 2, 6, 0, out, meta)
-        check(size >= 0) { "x264 output didn't fit (${out.capacity()} bytes)" }
+        check(size != -1) { "x264 output didn't fit (${out.capacity()} bytes)" }
+        check(size >= 0) { "x264 encode error" }
         return size
     }
 

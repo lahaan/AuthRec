@@ -51,14 +51,16 @@ internal class X265Encoder(
             p[1].buffer, p[1].rowStride, p[1].pixelStride,
             p[2].buffer, p[2].rowStride, p[2].pixelStride,
             if (sixteen) 2 else 1, if (sixteen) 6 else 0, ptsUs, out, meta)
-        check(size >= 0) { "x265 output didn't fit (${out.capacity()} bytes)" }
+        check(size != -1) { "x265 output didn't fit (${out.capacity()} bytes)" }
+        check(size >= 0) { "x265 encode error" }
         return size
     }
 
     /** Takes the next frame x265 still holds after the last input; 0 = all out. */
     override fun drain(out: ByteBuffer): Int {
         val size = nativeEncode(handle, null, 0, 0, null, 0, 0, null, 0, 0, 2, 6, 0, out, meta)
-        check(size >= 0) { "x265 output didn't fit (${out.capacity()} bytes)" }
+        check(size != -1) { "x265 output didn't fit (${out.capacity()} bytes)" }
+        check(size >= 0) { "x265 encode error" }
         return size
     }
 

@@ -109,12 +109,15 @@ class RecordingsActivity : Activity() {
     private var jobClip: Uri? = null
     private var jobProgress = 0f
     private var jobCooling = false
+    private var jobCelsius = 0f
+    private var jobStopping = false
     /** When the job began, moved on by the time it stood still to cool ([jobLeft]). */
     private var jobSince = 0L
     private var jobStoodSince = 0L
     private val busy get() = job != null || softJob != null
 
     private fun cancelJob() {
+        jobStopping = true // (the encoder finishes the frame it's on first: seconds, at 4K)
         job?.cancelled = true
         softJob?.cancelled = true
     }
@@ -525,6 +528,10 @@ class RecordingsActivity : Activity() {
         val total = clips.sumOf { it.bytes }
         summarise(0, "${clips.size} ${if (clips.size == 1) "clip" else "clips"} · ${mb(total)}")
         showVideos()
+        if (!busy) SoftwareTranscoder.takeInterrupted(this)?.let { name ->
+            GlassDialog.message(this, kit, "The last copy wasn't finished", "Android closed the app while it was compressing $name. " +
+                "No copy was saved; the original is as it was.", listOf(GlassDialog.Action("OK", main = true)))
+        }
         intent.getStringExtra("compress")?.let { name ->
             intent.removeExtra("compress")
             clips.firstOrNull { it.name == name }?.let { clip ->
@@ -644,7 +651,12 @@ class RecordingsActivity : Activity() {
             contentDescription = "Play ${clip.name}"
         }
         val details = kit.label(detailsOf(clip), 12f, dim = true)
-        val compress = textAction("Compress…") { if (busy && jobClip == clip.uri) cancelJob() else askCompress(clip) }
+        val compress = textAction("Compress…") {
+            if (busy && jobClip == clip.uri) {
+                cancelJob()
+                rowUpdaters[clip.uri]?.invoke()
+            } else askCompress(clip)
+        }
         val actions = actionRow(*listOfNotNull(
             textAction("Play") { play(clip) },
             textAction("Share") { share(clip) },
@@ -654,12 +666,13 @@ class RecordingsActivity : Activity() {
         rowUpdaters[clip.uri] = {
             val mine = jobClip == clip.uri && busy
             details.text = when {
-                mine && jobCooling -> "Paused: letting the phone cool down… ${(jobProgress * 100).toInt()} %"
+                mine && jobStopping -> "Stopping…"
+                mine && jobCooling -> "${(jobProgress * 100).toInt()} % · paused to cool: ${"%.1f".format(jobCelsius)} °C, goes on at ${"%.1f".format(SoftwareTranscoder.COOL_C)}"
                 mine -> "Compressing… ${(jobProgress * 100).toInt()} %${jobLeft()}"
                 else -> detailsOf(clip)
             }
             compress.text = if (mine) "Cancel" else "Compress…"
-            compress.isEnabled = !busy || mine
+            compress.isEnabled = !busy || (mine && !jobStopping)
             compress.alpha = if (compress.isEnabled) 1f else 0.4f
         }
         rowUpdaters[clip.uri]!!()
@@ -1140,7 +1153,8 @@ class RecordingsActivity : Activity() {
             val size = if (bytes < most * 0.8) "≈ ${mb(bytes)}, up to ${mb(most)} if grainy or dark" else "≈ ${mb(most)}"
             // (Such a clip was said to save hardly anything until 2026-12-25; the cap makes it as small as any other, at a cost.)
             val tight = if (bytes >= c.bytes * 0.8) "\nThis clip is tightly compressed already: the copy will look worse." else ""
-            estimate.text = "$size (the original: ${mb(c.bytes)})\nabout ${duration(secs)} · the original stays$tight"
+            val short = if (fitsMemory(c, codec)) "" else "\n${memoryNote(c, codec)}"
+            estimate.text = "$size (the original: ${mb(c.bytes)})\nabout ${duration(secs)} · the original stays$tight$short"
         }
         var markQuality: (Int) -> Unit = {}
         var markEffort: (Int) -> Unit = {}
@@ -1196,9 +1210,25 @@ class RecordingsActivity : Activity() {
                 prefs.edit().putString("compressQuality", quality.name).putString("compressEffort", effort.name)
                     .putString("compressFormat", codec.name).apply()
                 val tag = quality.name.lowercase() + (if (effort == Effort.THOROUGH) "-thorough" else "") + codec.tag
-                startSoftCompress(c, SoftwareTranscoder.Settings(codec.presets[effort.ordinal], codec.crfs[quality.ordinal], tag,
-                    format = codec.format, maxShare = quality.maxShare), Learn(codec, quality, effort, pixels))
+                val start = {
+                    startSoftCompress(c, SoftwareTranscoder.Settings(codec.presets[effort.ordinal], codec.crfs[quality.ordinal], tag,
+                        format = codec.format, maxShare = quality.maxShare), Learn(codec, quality, effort, pixels))
+                }
+                if (fitsMemory(c, codec)) start()
+                else GlassDialog.message(this, kit, "Not enough free memory", memoryNote(c, codec) +
+                    " Trying anyway is safe: it stops by itself if the phone runs out.",
+                    listOf(GlassDialog.Action("Cancel"), GlassDialog.Action("Try anyway", main = true) { start() }))
             }))
+    }
+
+    /** Whether the phone has the memory for a job now, with a little left for everything else (see [SoftwareTranscoder.memoryNeeded]). */
+    private fun fitsMemory(c: Clip, codec: Codec) =
+        SoftwareTranscoder.memoryNeeded(codec.format, c.width, c.height) + 300_000_000L < SoftwareTranscoder.freeMemory(this)
+
+    private fun memoryNote(c: Clip, codec: Codec): String {
+        fun gb(bytes: Long) = "%.1f GB".format(bytes / 1e9)
+        return "${codec.label} at this size takes about ${gb(SoftwareTranscoder.memoryNeeded(codec.format, c.width, c.height))} of memory and the phone has " +
+            "${gb(SoftwareTranscoder.freeMemory(this))} free. Close other apps" + (if (codec == Codec.AVC) "." else ", or use H.264: it takes the least.")
     }
 
     private fun explainCompress() {
@@ -1216,7 +1246,7 @@ class RecordingsActivity : Activity() {
                 "less. Grainy clips (night, high ISO) stop at a size limit for each quality and lose some grain " +
                 "instead, so a copy is always clearly smaller. The estimates learn from what your phone actually does.\n\n" +
                 "Compressing keeps every core of the phone busy, so it gets warm; it pauses by itself to cool down " +
-                "if needed. Keep this screen open until it's done.",
+                "if needed. It also needs a good part of the phone's memory, most for HEVC and AV1. Keep this screen open until it's done.",
             listOf(GlassDialog.Action("OK", main = true)))
     }
 
@@ -1252,6 +1282,7 @@ class RecordingsActivity : Activity() {
                     if (p.cooling) jobStoodSince = SystemClock.elapsedRealtime() else jobSince += SystemClock.elapsedRealtime() - jobStoodSince
                 }
                 jobCooling = p.cooling
+                jobCelsius = p.celsius
                 rowUpdaters[c.uri]?.invoke()
             }
         }
@@ -1259,6 +1290,7 @@ class RecordingsActivity : Activity() {
         jobClip = c.uri
         jobProgress = 0f
         jobCooling = false
+        jobStopping = false
         jobSince = SystemClock.elapsedRealtime()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         rowUpdaters.values.forEach { it() }
@@ -1286,6 +1318,8 @@ class RecordingsActivity : Activity() {
                 // Not String.format: the "%" of the share would be read as a format specifier.
                 say(r.error?.let { "Compress: $it" }
                     ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s")
+                if (r.error != null && !t.cancelled && !isFinishing) GlassDialog.message(this, kit, "No copy was made",
+                    "Compressing ${c.name}: ${r.error}.\n\nThe original is as it was.", listOf(GlassDialog.Action("OK", main = true)))
             }
         }, "compress").start()
     }
@@ -1301,6 +1335,7 @@ class RecordingsActivity : Activity() {
         job = t
         jobClip = c.uri
         jobProgress = 0f
+        jobStopping = false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         rowUpdaters.values.forEach { it() }
         Thread({

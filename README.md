@@ -72,7 +72,11 @@ open it.
 **Reporting a problem:** Settings → App → **Send diagnostics** and share the file (plus the clip
 itself, as a file, if a recording looks wrong).
 
-**Privacy:** the app goes online only to download the look AI's model, when you ask for it.
+**Updating:** Settings → App → **Check for updates** looks for a newer version here on GitHub
+(pre-releases too) and installs it over yours, keeping your settings and looks.
+
+**Privacy:** the app goes online only when you ask it to: to check for (and download) an update, and
+to download the look AI's model.
 
 ## Build
 

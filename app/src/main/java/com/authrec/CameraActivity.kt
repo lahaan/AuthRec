@@ -304,6 +304,8 @@ class CameraActivity : Activity() {
 
     /** A clip is being recorded (past the pre-roll that follows pressing REC, see [startRecording]). */
     internal val recording get() = recorder != null && !warmingUp
+    /** From the tap on Record until the clip is saved: nothing may take the app away. */
+    internal val capturing get() = recorder != null || warmingUp || stopping
     /** The clip is paused (see [togglePause]). */
     internal val paused get() = recorder?.pauses?.paused == true
     /** Time spent paused in the current clip, closed pauses only, and when the open one began. */
@@ -3528,6 +3530,7 @@ class CameraActivity : Activity() {
         applyView()
         updateUi()
         resumed = true
+        Updates.resumed(this)
         if (pendingScan) findLensesThenStart(forceScan = true) else {
             camera?.open(capture)
             openIsp()

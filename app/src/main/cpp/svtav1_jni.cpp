@@ -170,7 +170,7 @@ Java_com_authrec_record_SvtAv1Encoder_nativeOpen(JNIEnv*, jclass, jint width, ji
     // build, 128 frames); on the X14 Compress crawled to a halt around 30 % and the system killed
     // the app (owner, 2026-10-19). Level 3 with 4-frame mini-GOPs: 2.0 GB (4096x2304: 1.5 GB),
     // under 2K's default 2.4 GB, which works; about half the speed, temporal filtering kept.
-    if ((int64_t) width * height > 5'000'000) {
+    if ((int64_t) width * height > authrec::LEAN_ABOVE_PIXELS) {
         svt_av1_enc_parse_parameter(&c, "lp", "3");
         svt_av1_enc_parse_parameter(&c, "hierarchical-levels", "2");
     }

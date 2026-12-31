@@ -75,6 +75,13 @@ Java_com_authrec_record_X264Encoder_nativeOpen(JNIEnv* env, jclass, jint width, 
     p.vui.i_colmatrix = matrix;
     p.vui.b_fullrange = fullRange ? 1 : 0;
     p.i_threads = X264_THREADS_AUTO;
+    // Above 2K: fewer frames held at once, as in x265_jni.cpp. The defaults (12 threads, each on a
+    // frame of its own, and up to 40 frames of look-ahead) took 3.2 GB at 4K; these 1.8 GB.
+    if ((int64_t) width * height > authrec::LEAN_ABOVE_PIXELS) {
+        p.i_threads = 6;
+        p.i_sync_lookahead = 0;
+        if (p.rc.i_lookahead > 10) p.rc.i_lookahead = 10;
+    }
     if (x264_param_apply_profile(&p, "high") < 0) LOGW("x264: high profile not applied");
 
     s->encoder = x264_encoder_open(&p);
@@ -110,7 +117,7 @@ Java_com_authrec_record_X264Encoder_nativeHeaders(JNIEnv* env, jclass, jlong han
     return out;
 }
 
-/** As X265Encoder.nativeEncode: y == null drains; returns the access unit size, 0 = none, -1 = didn't fit. */
+/** As X265Encoder.nativeEncode: y == null drains; returns the access unit size, 0 = none, -1 = didn't fit, -2 = x264 failed. */
 extern "C" JNIEXPORT jint JNICALL
 Java_com_authrec_record_X264Encoder_nativeEncode(JNIEnv* env, jclass, jlong handle,
                                                  jobject y, jint yRow, jint yPix,
@@ -135,10 +142,14 @@ Java_com_authrec_record_X264Encoder_nativeEncode(JNIEnv* env, jclass, jlong hand
         s->in.i_pts = pts;
         size = x264_encoder_encode(s->encoder, &nals, &count, &s->in, &s->out);
     } else {
-        if (x264_encoder_delayed_frames(s->encoder) <= 0) return 0;
-        size = x264_encoder_encode(s->encoder, &nals, &count, nullptr, &s->out);
+        // While the frames still wait in its look-ahead, x264 answers the first calls with nothing
+        // (each only starts a thread): taken for "all out", that left a short clip's copy empty.
+        size = 0;
+        while (size == 0 && x264_encoder_delayed_frames(s->encoder) > 0)
+            size = x264_encoder_encode(s->encoder, &nals, &count, nullptr, &s->out);
     }
-    if (size <= 0) return 0;
+    if (size < 0) return -2;
+    if (size == 0) return 0;
     jint n = copyFrame(nals, count, size, env, out);
     jlong m[3] = {s->out.i_pts, s->out.i_dts, s->out.b_keyframe ? 1 : 0};
     env->SetLongArrayRegion(meta, 0, 3, m);
