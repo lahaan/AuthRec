@@ -47,8 +47,9 @@ public class UpdateSim {
         offers("1.0.1", "v1.0.2 v1.0.3-pre", next);
         offers("1.0.3-pre", "v1.0.3", "v1.0.2", "v1.0.3", "v1.0.3-pre");  // whatever GitHub's order is
         offers("1.0.2", "");
-        check("notes", Releases.INSTANCE.plainNotes("Less **heat**.\r\n\r\n**Install:** download `A.apk` below\nand open it.\r\n\r\n## New\r\n- a [link](https://x.y/z)\r\n- `code`, *slanted*, 2*3*4"),
-            "Less heat.\n\nNew\n• a link\n• code, slanted, 2*3*4");
+        check("notes", Releases.INSTANCE.summary("Less **heat**, a [link](https://x.y/z)\r\nand `code`.\r\n\r\n**Install:** download `A.apk`.\r\n\r\n## New"),
+            "Less heat, a link and code.");
+        check("no notes", Releases.INSTANCE.summary(""), "");
         System.out.println(bad == 0 ? "all as they should be" : bad + " wrong");
         System.exit(bad == 0 ? 0 : 1);
     }

@@ -163,7 +163,7 @@ internal object GlassDialog {
                 orientation = LinearLayout.VERTICAL
                 setPadding(activity.dp(24), activity.dp(20), activity.dp(24), activity.dp(4))
                 addView(kit.label(title, 18f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-                addView(kit.label(text, 14f, dim = true).apply { setLineSpacing(0f, 1.15f) },
+                if (text.isNotEmpty()) addView(kit.label(text, 14f, dim = true).apply { setLineSpacing(0f, 1.15f) },
                     LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = activity.dp(10) })
             })
         }, actions, turn)

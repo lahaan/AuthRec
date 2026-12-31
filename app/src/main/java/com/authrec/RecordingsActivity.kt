@@ -529,8 +529,7 @@ class RecordingsActivity : Activity() {
         summarise(0, "${clips.size} ${if (clips.size == 1) "clip" else "clips"} · ${mb(total)}")
         showVideos()
         if (!busy) SoftwareTranscoder.takeInterrupted(this)?.let { name ->
-            GlassDialog.message(this, kit, "The last copy wasn't finished", "Android closed the app while it was compressing $name. " +
-                "No copy was saved; the original is as it was.", listOf(GlassDialog.Action("OK", main = true)))
+            GlassDialog.message(this, kit, "The last copy wasn't finished", "Android closed the app while it was compressing $name.", listOf(GlassDialog.Action("OK", main = true)))
         }
         intent.getStringExtra("compress")?.let { name ->
             intent.removeExtra("compress")
@@ -1215,8 +1214,7 @@ class RecordingsActivity : Activity() {
                         format = codec.format, maxShare = quality.maxShare), Learn(codec, quality, effort, pixels))
                 }
                 if (fitsMemory(c, codec)) start()
-                else GlassDialog.message(this, kit, "Not enough free memory", memoryNote(c, codec) +
-                    " Trying anyway is safe: it stops by itself if the phone runs out.",
+                else GlassDialog.message(this, kit, "Not enough free memory", memoryNote(c, codec),
                     listOf(GlassDialog.Action("Cancel"), GlassDialog.Action("Try anyway", main = true) { start() }))
             }))
     }
@@ -1227,8 +1225,8 @@ class RecordingsActivity : Activity() {
 
     private fun memoryNote(c: Clip, codec: Codec): String {
         fun gb(bytes: Long) = "%.1f GB".format(bytes / 1e9)
-        return "${codec.label} at this size takes about ${gb(SoftwareTranscoder.memoryNeeded(codec.format, c.width, c.height))} of memory and the phone has " +
-            "${gb(SoftwareTranscoder.freeMemory(this))} free. Close other apps" + (if (codec == Codec.AVC) "." else ", or use H.264: it takes the least.")
+        return "Needs about ${gb(SoftwareTranscoder.memoryNeeded(codec.format, c.width, c.height))} of memory, ${gb(SoftwareTranscoder.freeMemory(this))} is free. " +
+            "Close other apps" + (if (codec == Codec.AVC) "." else " or use H.264.")
     }
 
     private fun explainCompress() {
@@ -1246,7 +1244,7 @@ class RecordingsActivity : Activity() {
                 "less. Grainy clips (night, high ISO) stop at a size limit for each quality and lose some grain " +
                 "instead, so a copy is always clearly smaller. The estimates learn from what your phone actually does.\n\n" +
                 "Compressing keeps every core of the phone busy, so it gets warm; it pauses by itself to cool down " +
-                "if needed. It also needs a good part of the phone's memory, most for HEVC and AV1. Keep this screen open until it's done.",
+                "if needed. Keep this screen open until it's done.",
             listOf(GlassDialog.Action("OK", main = true)))
     }
 
@@ -1319,7 +1317,7 @@ class RecordingsActivity : Activity() {
                 say(r.error?.let { "Compress: $it" }
                     ?: "Saved ${mb(r.bytes)} (${(r.bytes * 100 / c.bytes.coerceAtLeast(1)).toInt()} % of ${c.name}) in ${r.seconds.toInt()} s")
                 if (r.error != null && !t.cancelled && !isFinishing) GlassDialog.message(this, kit, "No copy was made",
-                    "Compressing ${c.name}: ${r.error}.\n\nThe original is as it was.", listOf(GlassDialog.Action("OK", main = true)))
+                    "${r.error}.", listOf(GlassDialog.Action("OK", main = true)))
             }
         }, "compress").start()
     }

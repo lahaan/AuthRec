@@ -87,7 +87,7 @@ internal object Updates {
         val j = Job().also { job = it }
         val kit = UiKit(activity, glass = true)
         val installed = installed(activity).versionName ?: "0"
-        val wait = GlassDialog.message(activity, kit, "Checking for updates…", "Asking GitHub for AuthRec's releases.",
+        val wait = GlassDialog.message(activity, kit, "Checking for updates…", "",
             listOf(GlassDialog.Action("Cancel") { j.cancel() }), turn)
         wait.setOnCancelListener { j.cancel() }
         Thread({
@@ -103,7 +103,7 @@ internal object Updates {
                     val offers = Releases.offers(all, installed)
                     EventLog.log("Update check: $installed installed, ${if (offers.isEmpty()) "nothing newer" else "newer: " + offers.joinToString { it.tag }}")
                     if (offers.isEmpty()) {
-                        tell(activity, turn, "You have the newest version", "AuthRec $installed. Nothing newer on GitHub, pre-releases included.")
+                        tell(activity, turn, "You have the newest version", "AuthRec $installed")
                     } else offer(activity, turn, installed, offers)
                 }
             }
@@ -115,7 +115,7 @@ internal object Updates {
         val go = afterPermission ?: return
         afterPermission = null
         if (activity.packageManager.canRequestPackageInstalls()) go()
-        else tell(activity, 0, "Not updated", "Android only lets AuthRec install an update once you allow it there. Nothing was downloaded.")
+        else tell(activity, 0, "Not updated", "AuthRec isn't allowed to install apps.")
     }
 
     // ---- What's new ----
@@ -130,9 +130,8 @@ internal object Updates {
         val notes = kit.label("", 14f, dim = true).apply { setLineSpacing(0f, 1.15f) }
         fun show() {
             title.text = "AuthRec ${chosen.name}"
-            facts.text = (if (chosen.preRelease) "Pre-release: newer, but tried less · " else "") +
-                "${date(chosen.date)} · ${mb(chosen.apkBytes)} · you have $installed"
-            notes.text = Releases.plainNotes(chosen.notes).ifEmpty { "(No notes.)" }
+            facts.text = (if (chosen.preRelease) "Pre-release · " else "") + "${date(chosen.date)} · ${mb(chosen.apkBytes)}"
+            notes.text = Releases.summary(chosen.notes)
         }
         val text = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
@@ -150,15 +149,19 @@ internal object Updates {
                 m(0)
                 addView(row, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = a.dp(10) })
             }
-            if (ours) addView(kit.label("Your settings, looks and clips stay. AuthRec closes while it's installed; open it again afterwards.", 14f), below(a, 10))
-            else addView(kit.label("This is a test build, signed with another key than the releases: Android can't update " +
-                "it in place. Uninstalling it first would delete AuthRec's settings and looks (clips and photos stay).", 14f), below(a, 10))
+            // (The whole notes were a wall of text here: owner, 2026-12-31, "overexplaining".)
             addView(notes, below(a, 10))
+            addView(kit.label("All changes ›", 14f).apply {
+                setTextColor(Glass.ACCENT)
+                setPadding(0, a.dp(8), a.dp(16), a.dp(8))
+                setOnClickListener { open(a, turn, chosen.page) }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            if (!ours) addView(kit.label("This is a test build: Android can't update it in place.", 14f), below(a, 4))
         }
         show()
         GlassDialog.show(a, kit, ScrollView(a).apply { addView(text) },
             if (ours) listOf(GlassDialog.Action("Not now"), GlassDialog.Action("Update", main = true) { allowed(a, turn) { download(a, turn, chosen) } })
-            else listOf(GlassDialog.Action("Open on GitHub") { open(a, turn, chosen.page) }, GlassDialog.Action("OK", main = true)), turn)
+            else listOf(GlassDialog.Action("OK", main = true)), turn)
     }
 
     private fun open(a: Activity, turn: Int, page: String) {
@@ -170,14 +173,13 @@ internal object Updates {
     private fun allowed(a: Activity, turn: Int, go: () -> Unit) {
         if (a.packageManager.canRequestPackageInstalls()) return go()
         val kit = UiKit(a, glass = true)
-        GlassDialog.message(a, kit, "One permission first", "Android asks whether AuthRec may install apps. It's used for this " +
-            "update only; you can take it back afterwards. The next screen is Android's: switch it on for AuthRec, then come back.",
+        GlassDialog.message(a, kit, "One permission first", "Allow AuthRec to install apps on the next screen, then come back.",
             listOf(GlassDialog.Action("Cancel"), GlassDialog.Action("Continue", main = true) {
                 afterPermission = go
                 runCatching { a.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${a.packageName}"))) }
                     .onFailure {
                         afterPermission = null
-                        tell(a, turn, "Not updated", "This phone has no screen for allowing it. Get the APK from github.com/lahaan/AuthRec/releases.")
+                        tell(a, turn, "Not updated", "Get it from github.com/lahaan/AuthRec/releases.")
                     }
             }), turn)
     }
@@ -219,8 +221,8 @@ internal object Updates {
                 main.post { state.text = "Checking it…" }
                 verify(a, file)
                 if (j.cancelled) throw IOException("cancelled")
-                if (a.capturing) throw Told("Stop the recording first, then update.")
-                main.post { state.text = "Handing it to Android…" }
+                if (a.capturing) throw Told("Stop the recording first.")
+                main.post { state.text = "Installing…" }
                 install(a, turn, file, release)
             }
             dir(a).deleteRecursively()  // the installer has its own copy
@@ -244,13 +246,13 @@ internal object Updates {
     private fun verify(context: Context, file: File) {
         val mine = installed(context, PackageManager.GET_SIGNING_CERTIFICATES)
         val theirs = context.packageManager.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES)
-            ?: throw Told("The download isn't an app this phone can read.")
-        if (theirs.packageName != context.packageName) throw Told("The download isn't AuthRec (${theirs.packageName}).")
-        if (theirs.longVersionCode < mine.longVersionCode) throw Told("That version is older than the one installed, and Android only goes forward.")
+            ?: throw Told("The download is damaged. Try again.")
+        if (theirs.packageName != context.packageName) throw Told("The download isn't AuthRec.")
+        if (theirs.longVersionCode < mine.longVersionCode) throw Told("That version is older than this one.")
         // (An archive's certificates may come back empty on some Androids: then the installer, which checks them anyway, decides.)
         val certs = certificates(theirs)
         if (certs.isNotEmpty() && certs != certificates(mine)) {
-            throw Told("The download is signed with another key than this copy of AuthRec, so Android can't update it in place. Nothing was changed.")
+            throw Told("The download is signed with another key.")
         }
     }
 
@@ -305,9 +307,8 @@ internal object Updates {
             val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
             EventLog.log("Update to ${from.tag}: installer status $status ${message ?: ""}")
             when (status) {
-                PackageInstaller.STATUS_SUCCESS -> {}
-                PackageInstaller.STATUS_FAILURE_ABORTED -> tell(from.activity, from.turn, "Not updated", "The installation was cancelled. AuthRec is as it was.")
-                else -> tell(from.activity, from.turn, "Not updated", "Android turned the update down: ${message ?: "status $status"}. AuthRec is as it was.")
+                PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> {} // (the user cancelled it: they know)
+                else -> tell(from.activity, from.turn, "Not updated", "Android refused it: ${message ?: "status $status"}")
             }
         }
     }
@@ -320,10 +321,10 @@ internal object Updates {
             val code = conn.responseCode
             if ((code == 403 || code == 429) && conn.getHeaderField("X-RateLimit-Remaining") == "0") {
                 val at = conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()
-                throw Told("GitHub answers only so many of these an hour from one network, and that's used up." +
-                    (at?.let { " Try again after ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it * 1000))}." } ?: " Try again later."))
+                throw Told("Too many checks from this network. Try again " +
+                    (at?.let { "after ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it * 1000))}." } ?: "later."))
             }
-            if (code != 200) throw Told("GitHub answered with an error (HTTP $code). Try again later.")
+            if (code != 200) throw Told("GitHub isn't answering (HTTP $code). Try again later.")
             return parse(conn.inputStream.bufferedReader().use { it.readText() })
         } finally {
             conn.disconnect()
@@ -352,7 +353,7 @@ internal object Updates {
         val sha = MessageDigest.getInstance("SHA-256")
         var done = 0L
         try {
-            if (conn.responseCode != 200) throw Told("GitHub answered with an error (HTTP ${conn.responseCode}). Try again later.")
+            if (conn.responseCode != 200) throw Told("GitHub isn't answering (HTTP ${conn.responseCode}). Try again later.")
             conn.inputStream.use { input ->
                 file.outputStream().use { out ->
                     val buf = ByteArray(1 shl 16)
@@ -373,7 +374,7 @@ internal object Updates {
         }
         val hash = sha.digest().joinToString("") { "%02x".format(it) }
         if (done != release.apkBytes || (release.sha256 != null && !hash.equals(release.sha256, ignoreCase = true))) {
-            throw Told("The download came out different from the file on GitHub. Nothing was installed; try again.")
+            throw Told("The download is damaged. Try again.")
         }
     }
 
@@ -391,13 +392,13 @@ internal object Updates {
     /** The camera is needed for something else just now: says so and returns true. */
     private fun refuseNow(a: CameraActivity, turn: Int): Boolean {
         if (!a.capturing) return false
-        tell(a, turn, "Recording", "Stop the recording first, then update.")
+        tell(a, turn, "Recording", "Stop the recording first.")
         return true
     }
 
     private fun why(e: Throwable) = when (e) {
         is Told -> e.message!!
-        is IOException -> "No connection to GitHub. Check that the phone is online and try again."
+        is IOException -> "No connection."
         else -> "Something went wrong: ${e.message ?: e.javaClass.simpleName}"
     }
 

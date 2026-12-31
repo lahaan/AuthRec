@@ -45,17 +45,7 @@ internal object Releases {
         return listOfNotNull(full, pre)
     }
 
-    /** Release notes without their Markdown, and without the paragraph on installing by hand. */
-    fun plainNotes(markdown: String): String = markdown.replace("\r", "").split(Regex("\n\\s*\n"))
-        .filterNot { it.trimStart().startsWith("**Install") }
-        .joinToString("\n\n") { paragraph ->
-            paragraph.lines().joinToString("\n") { line ->
-                line.replace(Regex("!\\[[^]]*]\\([^)]*\\)"), "")
-                    .replace(Regex("\\[([^]]*)]\\([^)]*\\)"), "$1")
-                    .replace(Regex("^#{1,6}\\s+"), "")
-                    .replace(Regex("^(\\s*)[-*]\\s+"), "$1• ")
-                    .replace("**", "").replace("`", "")
-                    .replace(Regex("(?<![\\w*])\\*([^*]+)\\*(?![\\w*])"), "$1")
-            }
-        }.trim()
+    /** The first paragraph of the release notes, which sums them up, without its Markdown. */
+    fun summary(markdown: String): String = markdown.replace("\r", "").trim().split(Regex("\n\\s*\n")).first()
+        .replace(Regex("\\[([^]]*)]\\([^)]*\\)"), "$1").replace(Regex("^#{1,6}\\s+"), "").replace("**", "").replace("`", "").replace('\n', ' ')
 }

@@ -23,7 +23,7 @@ internal object About {
         val text = "Free software under the GNU General Public License, version 3 (GPL-3.0): you may use, share and " +
             "change it under its terms. It comes with ABSOLUTELY NO WARRANTY.\n" +
             "Source code: github.com/lahaan/AuthRec\n" +
-            "New versions: Check for updates, in the settings. AuthRec goes online only when you ask for that, or for the look AI's model.\n\n" +
+            "Goes online only when you check for updates or download the look AI's model.\n\n" +
             "Compress uses:\n" +
             "• x265 4.2, the HEVC encoder by MulticoreWare, Inc. and contributors (x265.org), GPL-2.0 or later\n" +
             "• x264, the H.264 encoder by the VideoLAN project and contributors (videolan.org), GPL-2.0 or later\n" +

@@ -267,7 +267,7 @@ class SoftwareTranscoder(
         leastFree = minOf(leastFree, free)
         if (free > LOW_MEMORY_BYTES) lowSince = 0L
         else if (lowSince == 0L) lowSince = now
-        else if (now - lowSince > LOW_MEMORY_MS) error("stopped, the phone ran out of memory. Close other apps, or try H.264 (it needs the least)")
+        else if (now - lowSince > LOW_MEMORY_MS) error("The phone ran out of memory. Close other apps or use H.264")
     }
     private var lastMemoryCheck = 0L
     private var lowSince = 0L
